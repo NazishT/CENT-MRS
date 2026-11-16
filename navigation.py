@@ -1,309 +1,401 @@
-"""
-CENT-MRS: initial multi-robot Isaac Sim sanity test.
+"""CENT-MRS: centralized three-robot navigation environment and sanity tests.
 
-Three procedural robot bodies follow separate parallel paths.
-Motion is kinematic unicycle motion, not wheel-driven physics.
+Run using Isaac Sim's python.sh.
 
-Outputs:
-    outputs/scene.usda
-    outputs/trajectories.csv
-    outputs/summary.json
+Robot motion is kinematic unicycle motion. Robot-robot collisions are
+detected geometrically; the robot bodies do not have physical dynamics.
 """
 
 from isaacsim import SimulationApp
 
 simulation_app = SimulationApp({"headless": True})
 
-# Isaac Sim / USD imports must follow application creation.
-import csv
 import json
 import math
 from pathlib import Path
 
+import gymnasium as gym
 import numpy as np
+from gymnasium import spaces
 from pxr import Gf, UsdGeom
 from isaacsim.core.api import World
+from stable_baselines3.common.env_checker import check_env
 
 
-DT = 1.0 / 60.0
-MAX_SECONDS = 40.0
-ROBOT_RADIUS = 0.30
-ROBOT_HEIGHT = 0.25
-GOAL_TOLERANCE = 0.20
-MAX_SPEED = 0.40
-MAX_TURN_RATE = 1.20
-ARENA_HALF_SIZE = 5.0
+class CentralNavigationEnv(gym.Env):
+    metadata = {"render_modes": []}
 
-STARTS = np.array([
-    [-3.0, -2.0],
-    [-3.0,  0.0],
-    [-3.0,  2.0],
-], dtype=float)
+    def __init__(self):
+        super().__init__()
 
-GOALS = np.array([
-    [3.0, -2.0],
-    [3.0,  0.0],
-    [3.0,  2.0],
-], dtype=float)
+        self.n = 3
+        self.radius = 0.30
+        self.height = 0.25
+        self.half_size = 5.0
+        self.goal_tolerance = 0.20
+        self.max_speed = 0.40
+        self.max_turn = 1.20
+        self.physics_dt = 1.0 / 60.0
+        self.substeps = 6
+        self.control_dt = self.physics_dt * self.substeps
+        self.max_steps = 400
 
-# Different initial headings exercise turning as well as translation.
-INITIAL_HEADINGS = np.array([0.0, 0.6, -0.6])
-
-COLORS = [
-    (0.15, 0.45, 0.95),
-    (0.15, 0.75, 0.30),
-    (0.95, 0.35, 0.15),
-]
-
-
-def wrap_angle(angle):
-    return math.atan2(math.sin(angle), math.cos(angle))
-
-
-def create_robot(stage, index, color):
-    """Create a parent transform, cylindrical body, and heading marker."""
-    root = UsdGeom.Xform.Define(stage, f"/World/Robot_{index}")
-    translation = root.AddTranslateOp()
-    rotation = root.AddRotateZOp()
-
-    body = UsdGeom.Cylinder.Define(
-        stage, f"/World/Robot_{index}/Body"
-    )
-    body.CreateRadiusAttr(ROBOT_RADIUS)
-    body.CreateHeightAttr(ROBOT_HEIGHT)
-    body.CreateDisplayColorAttr([Gf.Vec3f(*color)])
-
-    nose = UsdGeom.Cube.Define(
-        stage, f"/World/Robot_{index}/Heading"
-    )
-    nose.CreateSizeAttr(1.0)
-    nose.CreateDisplayColorAttr([Gf.Vec3f(1.0, 1.0, 1.0)])
-    nose.AddTranslateOp().Set(
-        Gf.Vec3d(ROBOT_RADIUS, 0.0, ROBOT_HEIGHT / 2.0)
-    )
-    nose.AddScaleOp().Set(Gf.Vec3f(0.18, 0.08, 0.06))
-
-    return translation, rotation
-
-
-def set_robot_pose(handles, position, heading):
-    translation, rotation = handles
-    translation.Set(
-        Gf.Vec3d(
-            float(position[0]),
-            float(position[1]),
-            ROBOT_HEIGHT / 2.0,
+        self.action_space = spaces.Box(
+            low=-1.0, high=1.0, shape=(2 * self.n,), dtype=np.float32
         )
-    )
-    rotation.Set(math.degrees(float(heading)))
 
+        # Positions and relative goals remain in meters.
+        low = np.tile(
+            [-np.inf, -np.inf, -1, -1, -np.inf, -np.inf, 0],
+            self.n,
+        ).astype(np.float32)
+        high = np.tile(
+            [np.inf, np.inf, 1, 1, np.inf, np.inf, 1],
+            self.n,
+        ).astype(np.float32)
+        self.observation_space = spaces.Box(low=low, high=high)
 
-def create_goal(stage, index, position, color):
-    marker = UsdGeom.Cylinder.Define(
-        stage, f"/World/Goal_{index}"
-    )
-    marker.CreateRadiusAttr(GOAL_TOLERANCE)
-    marker.CreateHeightAttr(0.015)
-    marker.CreateDisplayColorAttr([Gf.Vec3f(*color)])
-    marker.AddTranslateOp().Set(
-        Gf.Vec3d(float(position[0]), float(position[1]), 0.01)
-    )
+        self.world = World(
+            stage_units_in_meters=1.0,
+            physics_dt=self.physics_dt,
+            rendering_dt=self.physics_dt,
+        )
+        self.world.scene.add_default_ground_plane()
 
+        self.robot_handles = []
+        self.goal_handles = []
+        stage = self.world.stage
+        colors = [
+            (0.15, 0.45, 0.95),
+            (0.15, 0.75, 0.30),
+            (0.95, 0.35, 0.15),
+        ]
 
-def check_collision(positions):
-    """Geometric robot-robot collision check in the horizontal plane."""
-    for i in range(len(positions)):
-        for j in range(i + 1, len(positions)):
-            distance = np.linalg.norm(positions[i] - positions[j])
-            if distance <= 2.0 * ROBOT_RADIUS:
-                return [i, j]
-    return None
+        for i, color in enumerate(colors):
+            root = UsdGeom.Xform.Define(stage, f"/World/Robot_{i}")
+            translate = root.AddTranslateOp()
+            rotate = root.AddRotateZOp()
+            self.robot_handles.append((translate, rotate))
 
+            body = UsdGeom.Cylinder.Define(
+                stage, f"/World/Robot_{i}/Body"
+            )
+            body.CreateRadiusAttr(self.radius)
+            body.CreateHeightAttr(self.height)
+            body.CreateDisplayColorAttr([Gf.Vec3f(*color)])
 
-def run():
-    output_dir = Path(__file__).resolve().parent / "outputs"
-    output_dir.mkdir(exist_ok=True)
+            nose = UsdGeom.Cube.Define(
+                stage, f"/World/Robot_{i}/Heading"
+            )
+            nose.CreateSizeAttr(1.0)
+            nose.CreateDisplayColorAttr([Gf.Vec3f(1, 1, 1)])
+            nose.AddTranslateOp().Set(
+                Gf.Vec3d(self.radius, 0, self.height / 2)
+            )
+            nose.AddScaleOp().Set(Gf.Vec3f(0.18, 0.08, 0.06))
 
-    world = World(
-        stage_units_in_meters=1.0,
-        physics_dt=DT,
-        rendering_dt=DT,
-    )
-    world.scene.add_default_ground_plane()
-    stage = world.stage
+            goal = UsdGeom.Cylinder.Define(
+                stage, f"/World/Goal_{i}"
+            )
+            goal.CreateRadiusAttr(self.goal_tolerance)
+            goal.CreateHeightAttr(0.015)
+            goal.CreateDisplayColorAttr([Gf.Vec3f(*color)])
+            self.goal_handles.append(goal.AddTranslateOp())
 
-    robot_handles = [
-        create_robot(stage, i, COLORS[i])
-        for i in range(len(STARTS))
-    ]
+        self.world.reset()
+        self.done = True
 
-    for i, goal in enumerate(GOALS):
-        create_goal(stage, i, goal, COLORS[i])
+    @staticmethod
+    def wrap(angle):
+        return np.arctan2(np.sin(angle), np.cos(angle))
 
-    positions = STARTS.copy()
-    headings = INITIAL_HEADINGS.copy()
+    def sync_scene(self):
+        for i, (translate, rotate) in enumerate(self.robot_handles):
+            translate.Set(Gf.Vec3d(
+                float(self.positions[i, 0]),
+                float(self.positions[i, 1]),
+                self.height / 2,
+            ))
+            rotate.Set(float(np.degrees(self.headings[i])))
 
-    for i in range(len(positions)):
-        set_robot_pose(robot_handles[i], positions[i], headings[i])
-
-    # Save the initial scene, which can later be opened in a GUI session.
-    stage.Export(str(output_dir / "scene.usda"))
-    world.reset()
-
-    reached = np.zeros(len(positions), dtype=bool)
-    arrival_times = [None] * len(positions)
-    path_lengths = np.zeros(len(positions))
-    rows = []
-    collision_pair = None
-    boundary_violation = False
-    elapsed = 0.0
-
-    def record_state(step):
-        distances = np.linalg.norm(GOALS - positions, axis=1)
-        for i in range(len(positions)):
-            rows.append([
-                step,
-                elapsed,
-                i,
-                positions[i, 0],
-                positions[i, 1],
-                headings[i],
-                GOALS[i, 0],
-                GOALS[i, 1],
-                distances[i],
-                int(reached[i]),
-            ])
-
-    record_state(0)
-
-    print("\nCENT-MRS: starting three-robot goal test", flush=True)
-
-    for step in range(1, int(MAX_SECONDS / DT) + 1):
-        previous_positions = positions.copy()
-
-        # One controller function conceptually receives the whole team state.
-        # For this easy test, each robot follows its own collision-free lane.
-        for i in range(len(positions)):
-            if reached[i]:
-                continue
-
-            delta = GOALS[i] - positions[i]
-            distance = float(np.linalg.norm(delta))
-            desired_heading = math.atan2(delta[1], delta[0])
-            heading_error = wrap_angle(desired_heading - headings[i])
-
-            angular_speed = float(np.clip(
-                2.0 * heading_error,
-                -MAX_TURN_RATE,
-                MAX_TURN_RATE,
+            self.goal_handles[i].Set(Gf.Vec3d(
+                float(self.goals[i, 0]),
+                float(self.goals[i, 1]),
+                0.01,
             ))
 
-            forward_speed = (
-                min(MAX_SPEED, distance)
-                * max(0.0, math.cos(heading_error))
+    def observation(self):
+        states = np.column_stack([
+            self.positions,
+            np.cos(self.headings),
+            np.sin(self.headings),
+            self.goals - self.positions,
+            self.arrived.astype(float),
+        ])
+        return states.reshape(-1).astype(np.float32)
+
+    def collision(self):
+        for i in range(self.n):
+            for j in range(i + 1, self.n):
+                separation = np.linalg.norm(
+                    self.positions[i] - self.positions[j]
+                )
+                if separation <= 2 * self.radius:
+                    return [i, j]
+        return None
+
+    def info(self):
+        return {
+            "team_success": bool(
+                self.arrived.all()
+                and self.collision_pair is None
+                and not self.boundary
+            ),
+            "robots_reached": int(self.arrived.sum()),
+            "collision_pair": self.collision_pair,
+            "boundary_violation": self.boundary,
+            "timeout": self.timeout,
+            "control_steps": self.steps,
+            "simulation_seconds": self.elapsed,
+            "final_goal_distances_m": np.linalg.norm(
+                self.goals - self.positions, axis=1
+            ).tolist(),
+            "path_lengths_m": self.path_lengths.tolist(),
+        }
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        scenario = (options or {}).get("scenario", "parallel")
+
+        if scenario == "parallel":
+            self.positions = np.array([
+                [-3.0, -2.0], [-3.0, 0.0], [-3.0, 2.0]
+            ])
+            self.goals = np.array([
+                [3.0, -2.0], [3.0, 0.0], [3.0, 2.0]
+            ])
+            self.headings = np.array([0.0, 0.6, -0.6])
+
+        elif scenario == "head_on":
+            self.positions = np.array([
+                [-2.0, 0.0], [2.0, 0.0], [-3.0, 3.0]
+            ])
+            self.goals = np.array([
+                [2.0, 0.0], [-2.0, 0.0], [3.0, 3.0]
+            ])
+            self.headings = np.array([0.0, math.pi, 0.0])
+
+        else:
+            raise ValueError(f"Unknown scenario: {scenario}")
+
+        self.arrived = np.zeros(self.n, dtype=bool)
+        self.path_lengths = np.zeros(self.n)
+        self.steps = 0
+        self.elapsed = 0.0
+        self.collision_pair = None
+        self.boundary = False
+        self.timeout = False
+        self.done = False
+
+        self.world.reset()
+        self.sync_scene()
+        return self.observation(), self.info()
+
+    def step(self, action):
+        if self.done:
+            raise RuntimeError("Episode finished: call reset() first.")
+
+        action = np.asarray(action, dtype=np.float32)
+        if action.shape != self.action_space.shape:
+            raise ValueError(f"Expected action shape {self.action_space.shape}")
+        if not np.isfinite(action).all():
+            raise ValueError("Actions must be finite.")
+
+        commands = np.clip(action, -1, 1).reshape(self.n, 2)
+        speeds = (commands[:, 0] + 1) * 0.5 * self.max_speed
+        turns = commands[:, 1] * self.max_turn
+
+        previous_distances = np.linalg.norm(
+            self.goals - self.positions, axis=1
+        )
+        previous_arrivals = self.arrived.copy()
+        previous_time = self.elapsed
+
+        # Check collisions at physics-step resolution, not only at control steps.
+        for _ in range(self.substeps):
+            active = ~self.arrived
+            previous_positions = self.positions.copy()
+
+            self.positions[active, 0] += (
+                speeds[active] * np.cos(self.headings[active])
+                * self.physics_dt
+            )
+            self.positions[active, 1] += (
+                speeds[active] * np.sin(self.headings[active])
+                * self.physics_dt
+            )
+            self.headings[active] = self.wrap(
+                self.headings[active] + turns[active] * self.physics_dt
             )
 
-            positions[i, 0] += (
-                forward_speed * math.cos(headings[i]) * DT
+            self.path_lengths += np.linalg.norm(
+                self.positions - previous_positions, axis=1
             )
-            positions[i, 1] += (
-                forward_speed * math.sin(headings[i]) * DT
-            )
-            headings[i] = wrap_angle(
-                headings[i] + angular_speed * DT
-            )
+            self.elapsed += self.physics_dt
 
-        elapsed = step * DT
-        path_lengths += np.linalg.norm(
-            positions - previous_positions, axis=1
+            distances = np.linalg.norm(
+                self.goals - self.positions, axis=1
+            )
+            self.arrived |= distances <= self.goal_tolerance
+
+            self.collision_pair = self.collision()
+            self.boundary = bool(np.any(
+                np.abs(self.positions) + self.radius > self.half_size
+            ))
+
+            self.sync_scene()
+            self.world.step(render=False)
+
+            if (
+                self.collision_pair is not None
+                or self.boundary
+                or self.arrived.all()
+            ):
+                break
+
+        self.steps += 1
+
+        distances = np.linalg.norm(
+            self.goals - self.positions, axis=1
+        )
+        progress = float(np.sum(previous_distances - distances))
+        new_arrivals = int(np.sum(self.arrived & ~previous_arrivals))
+
+        reward = (
+            2.0 * progress
+            + 5.0 * new_arrivals
+            - 0.1 * (self.elapsed - previous_time)
         )
 
-        distances = np.linalg.norm(GOALS - positions, axis=1)
-        newly_reached = (~reached) & (distances <= GOAL_TOLERANCE)
+        failure = self.collision_pair is not None or self.boundary
+        success = bool(self.arrived.all() and not failure)
 
-        for i in np.flatnonzero(newly_reached):
-            reached[i] = True
-            arrival_times[i] = elapsed
-            print(
-                f"Robot {i}: reached goal at {elapsed:.2f} s",
-                flush=True,
+        if failure:
+            reward -= 20.0
+        elif success:
+            reward += 10.0
+
+        terminated = bool(failure or success)
+        truncated = bool(self.steps >= self.max_steps and not terminated)
+        self.timeout = truncated
+        self.done = terminated or truncated
+
+        return (
+            self.observation(),
+            float(reward),
+            terminated,
+            truncated,
+            self.info(),
+        )
+
+    def baseline_action(self):
+        """Goal-seeking baseline with no inter-robot avoidance."""
+        commands = np.zeros((self.n, 2), dtype=np.float32)
+
+        for i in range(self.n):
+            if self.arrived[i]:
+                commands[i, 0] = -1.0
+                continue
+
+            delta = self.goals[i] - self.positions[i]
+            distance = float(np.linalg.norm(delta))
+            desired = math.atan2(delta[1], delta[0])
+            error = float(self.wrap(desired - self.headings[i]))
+
+            speed = (
+                min(self.max_speed, distance)
+                * max(0.0, math.cos(error))
             )
+            turn = np.clip(2.0 * error, -self.max_turn, self.max_turn)
 
-        for i in range(len(positions)):
-            set_robot_pose(robot_handles[i], positions[i], headings[i])
+            commands[i, 0] = 2.0 * speed / self.max_speed - 1.0
+            commands[i, 1] = turn / self.max_turn
 
-        world.step(render=False)
-        record_state(step)
+        return commands.reshape(-1)
 
-        collision_pair = check_collision(positions)
-        boundary_violation = bool(np.any(
-            np.abs(positions) + ROBOT_RADIUS > ARENA_HALF_SIZE
-        ))
 
-        if collision_pair is not None or boundary_violation:
+def run_baseline(env, scenario):
+    env.reset(seed=42, options={"scenario": scenario})
+    total_reward = 0.0
+
+    while True:
+        _, reward, terminated, truncated, info = env.step(
+            env.baseline_action()
+        )
+        total_reward += reward
+        if terminated or truncated:
+            return {
+                **info,
+                "terminated": terminated,
+                "truncated": truncated,
+                "episode_reward": total_reward,
+            }
+
+
+def sanity_tests():
+    env = CentralNavigationEnv()
+
+    print("\nChecking Gymnasium/SB3 interface...", flush=True)
+    check_env(env, warn=True)
+    print("PASS: environment interface", flush=True)
+
+    first, _ = env.reset(seed=42)
+    env.step(env.baseline_action())
+    second, _ = env.reset(seed=42)
+    assert np.array_equal(first, second), "Reset did not restore state."
+    assert env.steps == 0 and env.elapsed == 0
+    assert not env.arrived.any()
+    print("PASS: reset restores state", flush=True)
+
+    parallel = run_baseline(env, "parallel")
+    assert parallel["team_success"], parallel
+    print("PASS: parallel goals", flush=True)
+
+    repeated = run_baseline(env, "parallel")
+    assert parallel == repeated, "Repeated rollout changed."
+    print("PASS: repeated rollout is deterministic", flush=True)
+
+    head_on = run_baseline(env, "head_on")
+    assert head_on["collision_pair"] == [0, 1], head_on
+    assert head_on["terminated"] and not head_on["team_success"]
+    print("PASS: deliberate collision detected", flush=True)
+
+    env.reset()
+    stop = np.tile([-1.0, 0.0], env.n).astype(np.float32)
+    for _ in range(env.max_steps):
+        _, _, terminated, truncated, timeout = env.step(stop)
+        if terminated or truncated:
             break
+    assert truncated and not terminated and timeout["timeout"], timeout
+    print("PASS: stopped robots reach time limit", flush=True)
 
-        if step % 300 == 0:
-            print(
-                f"t={elapsed:.1f}s | distances="
-                f"{np.round(distances, 3).tolist()}",
-                flush=True,
-            )
-
-        if bool(np.all(reached)):
-            break
-
-    success = bool(
-        np.all(reached)
-        and collision_pair is None
-        and not boundary_violation
-    )
-
-    summary = {
-        "team_success": success,
-        "robots_reached": int(np.sum(reached)),
-        "robot_count": len(positions),
-        "collision_pair": collision_pair,
-        "boundary_violation": boundary_violation,
-        "timeout": bool(
-            not success
-            and collision_pair is None
-            and not boundary_violation
-        ),
-        "simulation_seconds": elapsed,
-        "arrival_times_seconds": arrival_times,
-        "path_lengths_meters": path_lengths.tolist(),
-        "final_goal_distances_meters": np.linalg.norm(
-            GOALS - positions, axis=1
-        ).tolist(),
-        "motion_model": "kinematic_unicycle",
+    output_dir = Path(__file__).resolve().parent / "outputs"
+    output_dir.mkdir(exist_ok=True)
+    results = {
+        "parallel": parallel,
+        "head_on": head_on,
+        "timeout": timeout,
     }
-
-    with (output_dir / "trajectories.csv").open(
-        "w", newline=""
-    ) as handle:
-        writer = csv.writer(handle)
-        writer.writerow([
-            "step", "time_s", "robot_id", "x", "y", "heading_rad",
-            "goal_x", "goal_y", "goal_distance_m", "reached",
-        ])
-        writer.writerows(rows)
-
-    (output_dir / "summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n"
+    (output_dir / "sanity_results.json").write_text(
+        json.dumps(results, indent=2) + "\n"
     )
 
-    print("\nEVALUATION SUMMARY", flush=True)
-    print(json.dumps(summary, indent=2), flush=True)
-    print(f"\nOutputs saved to: {output_dir}", flush=True)
-
-    return success
+    print("\nALL SANITY TESTS PASSED", flush=True)
+    print(json.dumps(results, indent=2), flush=True)
 
 
 if __name__ == "__main__":
     try:
-        successful = run()
+        sanity_tests()
     finally:
         simulation_app.close()
-
-    raise SystemExit(0 if successful else 1)
