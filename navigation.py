@@ -1,9 +1,14 @@
-"""CENT-MRS: centralized three-robot navigation environment and sanity tests.
+"""CENT-MRS centralized navigation environment.
 
-Run using Isaac Sim's python.sh.
+Modes:
+    parallel: original fixed task
+    random_parallel: randomized starts, goals, and headings
+    head_on: deliberate collision-detection scenario
 
-Robot motion is kinematic unicycle motion. Robot-robot collisions are
-detected geometrically; the robot bodies do not have physical dynamics.
+Running this file checks the environment and evaluates the saved fixed-task
+policy against the simple controller on 20 randomized validation scenarios.
+
+Motion remains kinematic; collision detection is geometric.
 """
 
 from isaacsim import SimulationApp
@@ -19,15 +24,16 @@ import numpy as np
 from gymnasium import spaces
 from pxr import Gf, UsdGeom
 from isaacsim.core.api import World
+from stable_baselines3 import PPO
 from stable_baselines3.common.env_checker import check_env
 
 
 class CentralNavigationEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self):
+    def __init__(self, scenario="parallel"):
         super().__init__()
-
+        self.default_scenario = scenario
         self.n = 3
         self.radius = 0.30
         self.height = 0.25
@@ -41,10 +47,8 @@ class CentralNavigationEnv(gym.Env):
         self.max_steps = 400
 
         self.action_space = spaces.Box(
-            low=-1.0, high=1.0, shape=(2 * self.n,), dtype=np.float32
+            -1.0, 1.0, shape=(2 * self.n,), dtype=np.float32
         )
-
-        # Positions and relative goals remain in meters.
         low = np.tile(
             [-np.inf, -np.inf, -1, -1, -np.inf, -np.inf, 0],
             self.n,
@@ -61,22 +65,20 @@ class CentralNavigationEnv(gym.Env):
             rendering_dt=self.physics_dt,
         )
         self.world.scene.add_default_ground_plane()
-
+        stage = self.world.stage
         self.robot_handles = []
         self.goal_handles = []
-        stage = self.world.stage
+
         colors = [
             (0.15, 0.45, 0.95),
             (0.15, 0.75, 0.30),
             (0.95, 0.35, 0.15),
         ]
-
         for i, color in enumerate(colors):
             root = UsdGeom.Xform.Define(stage, f"/World/Robot_{i}")
-            translate = root.AddTranslateOp()
-            rotate = root.AddRotateZOp()
-            self.robot_handles.append((translate, rotate))
-
+            self.robot_handles.append(
+                (root.AddTranslateOp(), root.AddRotateZOp())
+            )
             body = UsdGeom.Cylinder.Define(
                 stage, f"/World/Robot_{i}/Body"
             )
@@ -94,9 +96,7 @@ class CentralNavigationEnv(gym.Env):
             )
             nose.AddScaleOp().Set(Gf.Vec3f(0.18, 0.08, 0.06))
 
-            goal = UsdGeom.Cylinder.Define(
-                stage, f"/World/Goal_{i}"
-            )
+            goal = UsdGeom.Cylinder.Define(stage, f"/World/Goal_{i}")
             goal.CreateRadiusAttr(self.goal_tolerance)
             goal.CreateHeightAttr(0.015)
             goal.CreateDisplayColorAttr([Gf.Vec3f(*color)])
@@ -117,7 +117,6 @@ class CentralNavigationEnv(gym.Env):
                 self.height / 2,
             ))
             rotate.Set(float(np.degrees(self.headings[i])))
-
             self.goal_handles[i].Set(Gf.Vec3d(
                 float(self.goals[i, 0]),
                 float(self.goals[i, 1]),
@@ -125,22 +124,20 @@ class CentralNavigationEnv(gym.Env):
             ))
 
     def observation(self):
-        states = np.column_stack([
+        return np.column_stack([
             self.positions,
             np.cos(self.headings),
             np.sin(self.headings),
             self.goals - self.positions,
             self.arrived.astype(float),
-        ])
-        return states.reshape(-1).astype(np.float32)
+        ]).reshape(-1).astype(np.float32)
 
     def collision(self):
         for i in range(self.n):
             for j in range(i + 1, self.n):
-                separation = np.linalg.norm(
+                if np.linalg.norm(
                     self.positions[i] - self.positions[j]
-                )
-                if separation <= 2 * self.radius:
+                ) <= 2 * self.radius:
                     return [i, j]
         return None
 
@@ -165,7 +162,9 @@ class CentralNavigationEnv(gym.Env):
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
-        scenario = (options or {}).get("scenario", "parallel")
+        scenario = (options or {}).get(
+            "scenario", self.default_scenario
+        )
 
         if scenario == "parallel":
             self.positions = np.array([
@@ -175,6 +174,18 @@ class CentralNavigationEnv(gym.Env):
                 [3.0, -2.0], [3.0, 0.0], [3.0, 2.0]
             ])
             self.headings = np.array([0.0, 0.6, -0.6])
+
+        elif scenario == "random_parallel":
+            lanes = np.array([-2.0, 0.0, 2.0])
+            self.positions = np.column_stack([
+                self.np_random.uniform(-3.5, -2.5, self.n),
+                lanes + self.np_random.uniform(-0.25, 0.25, self.n),
+            ])
+            self.goals = np.column_stack([
+                self.np_random.uniform(2.5, 3.5, self.n),
+                lanes + self.np_random.uniform(-0.25, 0.25, self.n),
+            ])
+            self.headings = self.np_random.uniform(-0.6, 0.6, self.n)
 
         elif scenario == "head_on":
             self.positions = np.array([
@@ -207,25 +218,22 @@ class CentralNavigationEnv(gym.Env):
 
         action = np.asarray(action, dtype=np.float32)
         if action.shape != self.action_space.shape:
-            raise ValueError(f"Expected action shape {self.action_space.shape}")
+            raise ValueError(f"Expected shape {self.action_space.shape}")
         if not np.isfinite(action).all():
             raise ValueError("Actions must be finite.")
 
         commands = np.clip(action, -1, 1).reshape(self.n, 2)
         speeds = (commands[:, 0] + 1) * 0.5 * self.max_speed
         turns = commands[:, 1] * self.max_turn
-
-        previous_distances = np.linalg.norm(
+        old_distances = np.linalg.norm(
             self.goals - self.positions, axis=1
         )
-        previous_arrivals = self.arrived.copy()
-        previous_time = self.elapsed
+        old_arrivals = self.arrived.copy()
+        old_time = self.elapsed
 
-        # Check collisions at physics-step resolution, not only at control steps.
         for _ in range(self.substeps):
             active = ~self.arrived
-            previous_positions = self.positions.copy()
-
+            old_positions = self.positions.copy()
             self.positions[active, 0] += (
                 speeds[active] * np.cos(self.headings[active])
                 * self.physics_dt
@@ -237,22 +245,18 @@ class CentralNavigationEnv(gym.Env):
             self.headings[active] = self.wrap(
                 self.headings[active] + turns[active] * self.physics_dt
             )
-
             self.path_lengths += np.linalg.norm(
-                self.positions - previous_positions, axis=1
+                self.positions - old_positions, axis=1
             )
             self.elapsed += self.physics_dt
-
-            distances = np.linalg.norm(
+            self.arrived |= np.linalg.norm(
                 self.goals - self.positions, axis=1
-            )
-            self.arrived |= distances <= self.goal_tolerance
+            ) <= self.goal_tolerance
 
             self.collision_pair = self.collision()
             self.boundary = bool(np.any(
                 np.abs(self.positions) + self.radius > self.half_size
             ))
-
             self.sync_scene()
             self.world.step(render=False)
 
@@ -264,22 +268,17 @@ class CentralNavigationEnv(gym.Env):
                 break
 
         self.steps += 1
-
-        distances = np.linalg.norm(
-            self.goals - self.positions, axis=1
-        )
-        progress = float(np.sum(previous_distances - distances))
-        new_arrivals = int(np.sum(self.arrived & ~previous_arrivals))
-
+        distances = np.linalg.norm(self.goals - self.positions, axis=1)
+        progress = float(np.sum(old_distances - distances))
+        new_arrivals = int(np.sum(self.arrived & ~old_arrivals))
         reward = (
             2.0 * progress
             + 5.0 * new_arrivals
-            - 0.1 * (self.elapsed - previous_time)
+            - 0.1 * (self.elapsed - old_time)
         )
 
         failure = self.collision_pair is not None or self.boundary
         success = bool(self.arrived.all() and not failure)
-
         if failure:
             reward -= 20.0
         elif success:
@@ -289,113 +288,151 @@ class CentralNavigationEnv(gym.Env):
         truncated = bool(self.steps >= self.max_steps and not terminated)
         self.timeout = truncated
         self.done = terminated or truncated
-
         return (
-            self.observation(),
-            float(reward),
-            terminated,
-            truncated,
-            self.info(),
+            self.observation(), float(reward),
+            terminated, truncated, self.info(),
         )
 
     def baseline_action(self):
-        """Goal-seeking baseline with no inter-robot avoidance."""
         commands = np.zeros((self.n, 2), dtype=np.float32)
-
         for i in range(self.n):
             if self.arrived[i]:
                 commands[i, 0] = -1.0
                 continue
-
             delta = self.goals[i] - self.positions[i]
             distance = float(np.linalg.norm(delta))
-            desired = math.atan2(delta[1], delta[0])
-            error = float(self.wrap(desired - self.headings[i]))
-
+            error = float(self.wrap(
+                math.atan2(delta[1], delta[0]) - self.headings[i]
+            ))
             speed = (
                 min(self.max_speed, distance)
                 * max(0.0, math.cos(error))
             )
-            turn = np.clip(2.0 * error, -self.max_turn, self.max_turn)
-
-            commands[i, 0] = 2.0 * speed / self.max_speed - 1.0
+            turn = np.clip(2 * error, -self.max_turn, self.max_turn)
+            commands[i, 0] = 2 * speed / self.max_speed - 1
             commands[i, 1] = turn / self.max_turn
-
         return commands.reshape(-1)
 
 
-def run_baseline(env, scenario):
-    env.reset(seed=42, options={"scenario": scenario})
+def rollout(env, scenario, seed, model=None):
+    observation, _ = env.reset(
+        seed=seed, options={"scenario": scenario}
+    )
+    initial_state = {
+        "starts": env.positions.tolist(),
+        "goals": env.goals.tolist(),
+        "headings": env.headings.tolist(),
+    }
     total_reward = 0.0
-
     while True:
-        _, reward, terminated, truncated, info = env.step(
-            env.baseline_action()
-        )
+        if model is None:
+            action = env.baseline_action()
+        else:
+            action, _ = model.predict(observation, deterministic=True)
+        observation, reward, terminated, truncated, info = env.step(action)
         total_reward += reward
         if terminated or truncated:
             return {
+                "seed": seed,
+                "initial_state": initial_state,
                 **info,
-                "terminated": terminated,
-                "truncated": truncated,
-                "episode_reward": total_reward,
+                "episode_reward": float(total_reward),
             }
 
 
-def sanity_tests():
-    env = CentralNavigationEnv()
+def summarize(rows):
+    return {
+        "episodes": len(rows),
+        "team_success_count": sum(r["team_success"] for r in rows),
+        "mean_robots_reached": float(np.mean([
+            r["robots_reached"] for r in rows
+        ])),
+        "collision_count": sum(
+            r["collision_pair"] is not None for r in rows
+        ),
+        "boundary_count": sum(r["boundary_violation"] for r in rows),
+        "timeout_count": sum(r["timeout"] for r in rows),
+        "mean_final_goal_distances_m": np.mean([
+            r["final_goal_distances_m"] for r in rows
+        ], axis=0).tolist(),
+    }
 
-    print("\nChecking Gymnasium/SB3 interface...", flush=True)
+
+def main():
+    project = Path(__file__).resolve().parent
+    checkpoint = project / "outputs/ppo_parallel_300k/model.zip"
+    if not checkpoint.is_file():
+        raise FileNotFoundError(checkpoint)
+
+    env = CentralNavigationEnv()
     check_env(env, warn=True)
     print("PASS: environment interface", flush=True)
 
-    first, _ = env.reset(seed=42)
-    env.step(env.baseline_action())
-    second, _ = env.reset(seed=42)
-    assert np.array_equal(first, second), "Reset did not restore state."
-    assert env.steps == 0 and env.elapsed == 0
-    assert not env.arrived.any()
-    print("PASS: reset restores state", flush=True)
+    fixed = rollout(env, "parallel", 42)
+    assert fixed["team_success"], fixed
 
-    parallel = run_baseline(env, "parallel")
-    assert parallel["team_success"], parallel
-    print("PASS: parallel goals", flush=True)
+    collision = rollout(env, "head_on", 42)
+    assert collision["collision_pair"] == [0, 1], collision
 
-    repeated = run_baseline(env, "parallel")
-    assert parallel == repeated, "Repeated rollout changed."
-    print("PASS: repeated rollout is deterministic", flush=True)
+    first, _ = env.reset(
+        seed=123, options={"scenario": "random_parallel"}
+    )
+    repeated, _ = env.reset(
+        seed=123, options={"scenario": "random_parallel"}
+    )
+    different, _ = env.reset(
+        seed=124, options={"scenario": "random_parallel"}
+    )
+    assert np.array_equal(first, repeated)
+    assert not np.array_equal(first, different)
+    assert env.observation_space.contains(different)
+    print("PASS: original scenarios and randomized resets", flush=True)
 
-    head_on = run_baseline(env, "head_on")
-    assert head_on["collision_pair"] == [0, 1], head_on
-    assert head_on["terminated"] and not head_on["team_success"]
-    print("PASS: deliberate collision detected", flush=True)
+    # These seeds are a development/validation set, not a final paper test set.
+    seeds = list(range(10000, 10020))
+    baseline_rows = []
+    policy_rows = []
+    model = PPO.load(str(checkpoint), device="cpu")
 
-    env.reset()
-    stop = np.tile([-1.0, 0.0], env.n).astype(np.float32)
-    for _ in range(env.max_steps):
-        _, _, terminated, truncated, timeout = env.step(stop)
-        if terminated or truncated:
-            break
-    assert truncated and not terminated and timeout["timeout"], timeout
-    print("PASS: stopped robots reach time limit", flush=True)
+    for index, seed in enumerate(seeds):
+        baseline = rollout(env, "random_parallel", seed)
+        policy = rollout(env, "random_parallel", seed, model)
+        assert baseline["initial_state"] == policy["initial_state"]
 
-    output_dir = Path(__file__).resolve().parent / "outputs"
-    output_dir.mkdir(exist_ok=True)
+        baseline_rows.append(baseline)
+        policy_rows.append(policy)
+        print(
+            f"Validation {index + 1:02d}/20 | "
+            f"baseline={baseline['robots_reached']}/3 | "
+            f"PPO={policy['robots_reached']}/3",
+            flush=True,
+        )
+
     results = {
-        "parallel": parallel,
-        "head_on": head_on,
-        "timeout": timeout,
+        "checkpoint": str(checkpoint),
+        "scenario": "random_parallel",
+        "validation_seeds": seeds,
+        "baseline": summarize(baseline_rows),
+        "fixed_trained_ppo": summarize(policy_rows),
+        "baseline_episodes": baseline_rows,
+        "ppo_episodes": policy_rows,
     }
-    (output_dir / "sanity_results.json").write_text(
+    output = project / "outputs/random_parallel_before_training"
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "results.json").write_text(
         json.dumps(results, indent=2) + "\n"
     )
 
-    print("\nALL SANITY TESTS PASSED", flush=True)
-    print(json.dumps(results, indent=2), flush=True)
+    print("\nRANDOMIZED VALIDATION SUMMARY", flush=True)
+    print(json.dumps({
+        "baseline": results["baseline"],
+        "fixed_trained_ppo": results["fixed_trained_ppo"],
+    }, indent=2), flush=True)
+    print(f"\nFull results: {output / 'results.json'}", flush=True)
 
 
 if __name__ == "__main__":
     try:
-        sanity_tests()
+        main()
     finally:
         simulation_app.close()

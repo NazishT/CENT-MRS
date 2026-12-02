@@ -1,6 +1,16 @@
-"""Continue the unchanged fixed-parallel PPO experiment to 307,200 steps."""
+"""Continue randomized training with validation between training blocks.
 
-from navigation import CentralNavigationEnv, simulation_app
+Uses one Isaac Sim environment sequentially for training and evaluation.
+Detach and reattach the training environment after evaluation so PPO resets
+its cached observation before collecting another rollout.
+"""
+
+from navigation import (
+    CentralNavigationEnv,
+    simulation_app,
+    rollout,
+    summarize,
+)
 
 import json
 import time
@@ -10,95 +20,125 @@ from stable_baselines3 import PPO
 from stable_baselines3.common.monitor import Monitor
 
 
-def evaluate(model, env):
-    observation, _ = env.reset(seed=42)
-    total_reward = 0.0
-
-    while True:
-        action, _ = model.predict(observation, deterministic=True)
-        observation, reward, terminated, truncated, info = env.step(action)
-        total_reward += reward
-
-        if terminated or truncated:
-            return {
-                **info,
-                "terminated": bool(terminated),
-                "truncated": bool(truncated),
-                "episode_reward": float(total_reward),
-            }
-
-
 def main():
     project = Path(__file__).resolve().parent
-    source = project / "outputs/ppo_parallel_100k/model.zip"
-    output = project / "outputs/ppo_parallel_300k"
-    additional_steps = 204800
+    source = project / "outputs/ppo_random_parallel/model.zip"
+    output = project / "outputs/ppo_random_parallel_continued"
+    seeds = list(range(10000, 10020))
+    block_steps = 25600
+    blocks = 4
 
     if not source.is_file():
-        raise FileNotFoundError(f"Missing checkpoint: {source}")
-    if (output / "model.zip").exists():
+        raise FileNotFoundError(source)
+    if output.exists():
         raise FileExistsError(
-            f"A completed run already exists at {output}"
+            f"{output} already exists. Inspect it before repeating this run."
         )
+    output.mkdir(parents=True)
 
-    output.mkdir(parents=True, exist_ok=True)
-
+    raw_env = CentralNavigationEnv(scenario="random_parallel")
     env = Monitor(
-        CentralNavigationEnv(),
+        raw_env,
         filename=str(output / "training"),
         info_keywords=(
-            "team_success",
-            "robots_reached",
-            "boundary_violation",
-            "timeout",
+            "team_success", "robots_reached",
+            "boundary_violation", "timeout",
         ),
     )
-
     model = PPO.load(str(source), env=env, device="cpu")
     initial_steps = int(model.num_timesteps)
 
-    config = {
-        "source_checkpoint": str(source),
-        "initial_training_steps": initial_steps,
-        "additional_requested_steps": additional_steps,
-        "expected_cumulative_steps": initial_steps + additional_steps,
-        "scenario": "fixed_parallel",
-        "settings": "Inherited unchanged from source checkpoint",
-        "environment": "Unchanged navigation.py",
-    }
-    (output / "config.json").write_text(
-        json.dumps(config, indent=2) + "\n"
-    )
+    history = []
+    best_score = None
 
-    print(f"\nContinuing from {initial_steps} steps", flush=True)
+    def validate(label):
+        nonlocal best_score
+
+        rows = [
+            rollout(raw_env, "random_parallel", seed, model)
+            for seed in seeds
+        ]
+        summary = summarize(rows)
+        fixed = rollout(raw_env, "parallel", 42, model)
+
+        # Prioritize completing the whole team, then individual arrivals.
+        # Remaining distance breaks otherwise equal scores.
+        mean_distance = sum(
+            summary["mean_final_goal_distances_m"]
+        ) / raw_env.n
+        score = (
+            summary["team_success_count"],
+            summary["mean_robots_reached"],
+            -mean_distance,
+        )
+
+        record = {
+            "label": label,
+            "cumulative_steps": int(model.num_timesteps),
+            "randomized_validation": summary,
+            "fixed_scenario": fixed,
+            "episodes": rows,
+        }
+        history.append(record)
+
+        if best_score is None or score > best_score:
+            best_score = score
+            model.save(str(output / "best_model"))
+            (output / "best_results.json").write_text(
+                json.dumps(record, indent=2) + "\n"
+            )
+            print("Saved new best validation checkpoint.", flush=True)
+
+        (output / "validation_history.json").write_text(
+            json.dumps(history, indent=2) + "\n"
+        )
+
+        print(json.dumps({
+            "label": label,
+            "cumulative_steps": int(model.num_timesteps),
+            "randomized_validation": summary,
+            "fixed_success": fixed["team_success"],
+        }, indent=2), flush=True)
+
+    # Establish the starting checkpoint's score.
+    validate("before_continuation")
     started = time.perf_counter()
 
-    model.learn(
-        total_timesteps=additional_steps,
-        reset_num_timesteps=False,
-    )
+    for block in range(1, blocks + 1):
+        # Evaluation changed the simulator state. Clear PPO's cached
+        # observation, reset the Monitor, and seed the next training stream.
+        model.set_env(env, force_reset=True)
+        model.set_random_seed(200 + block)
+        env.reset(seed=200 + block)
 
-    training_seconds = time.perf_counter() - started
-    completed_steps = int(model.num_timesteps) - initial_steps
+        print(f"\nTRAINING BLOCK {block}/{blocks}", flush=True)
+        model.learn(
+            total_timesteps=block_steps,
+            reset_num_timesteps=False,
+        )
 
-    model.save(str(output / "model"))
-    loaded = PPO.load(str(output / "model"), device="cpu")
+        model.save(str(output / "latest_model"))
+        validate(f"after_block_{block}")
 
-    results = {
-        "cumulative_training_steps": int(model.num_timesteps),
-        "additional_completed_steps": completed_steps,
-        "training_wall_seconds": training_seconds,
-        "training_steps_per_second": completed_steps / training_seconds,
-        "evaluation": evaluate(loaded, env),
-        "scope": "Single deterministic rollout on the fixed training scenario",
+    run_summary = {
+        "source_checkpoint": str(source),
+        "initial_steps": initial_steps,
+        "final_steps": int(model.num_timesteps),
+        "additional_steps": int(model.num_timesteps) - initial_steps,
+        "training_and_validation_wall_seconds": (
+            time.perf_counter() - started
+        ),
+        "validation_seeds": seeds,
+        "best_checkpoint": str(output / "best_model.zip"),
+        "latest_checkpoint": str(output / "latest_model.zip"),
+        "scope": "Development validation; not final paper testing.",
     }
-
-    (output / "results.json").write_text(
-        json.dumps(results, indent=2) + "\n"
+    (output / "run_summary.json").write_text(
+        json.dumps(run_summary, indent=2) + "\n"
     )
 
-    print("\nCONTINUED TRAINING COMPLETE", flush=True)
-    print(json.dumps(results, indent=2), flush=True)
+    print("\nCONTINUATION COMPLETE", flush=True)
+    print(json.dumps(run_summary, indent=2), flush=True)
     env.close()
 
 
