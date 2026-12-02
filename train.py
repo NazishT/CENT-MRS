@@ -1,10 +1,10 @@
-"""Continue randomized training with validation between training blocks.
+from pathlib import Path
+import json
+import sys
+import time
+import traceback
 
-Uses one Isaac Sim environment sequentially for training and evaluation.
-Detach and reattach the training environment after evaluation so PPO resets
-its cached observation before collecting another rollout.
-"""
-
+# Import navigation first: it initializes Isaac Sim.
 from navigation import (
     CentralNavigationEnv,
     simulation_app,
@@ -12,64 +12,131 @@ from navigation import (
     summarize,
 )
 
-import json
-import time
-from pathlib import Path
-
 from stable_baselines3 import PPO
 from stable_baselines3.common.monitor import Monitor
 
 
-def main():
-    project = Path(__file__).resolve().parent
-    source = project / "outputs/ppo_random_parallel/model.zip"
-    output = project / "outputs/ppo_random_parallel_continued"
-    seeds = list(range(10000, 10020))
-    block_steps = 25600
-    blocks = 4
+ROOT = Path(__file__).resolve().parent
 
-    if not source.is_file():
-        raise FileNotFoundError(source)
-    if output.exists():
+SOURCE = ROOT / "outputs/ppo_parallel_300k/model.zip"
+OUTPUT = ROOT / "outputs/ppo_random_parallel_low_lr"
+
+LEARNING_RATE = 1e-4
+BLOCK_STEPS = 25_600
+NUMBER_OF_BLOCKS = 4
+VALIDATION_SEEDS = list(range(10_000, 10_020))
+
+
+def save_json(path, data):
+    # Replace only after the complete JSON has been written.
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def main():
+    if not SOURCE.is_file():
+        raise FileNotFoundError(f"Starting checkpoint missing: {SOURCE}")
+
+    # Protect previous experiment results from accidental overwriting.
+    if OUTPUT.exists():
         raise FileExistsError(
-            f"{output} already exists. Inspect it before repeating this run."
+            f"Output directory already exists: {OUTPUT}\n"
+            "Inspect its contents before restarting this experiment."
         )
-    output.mkdir(parents=True)
+
+    OUTPUT.mkdir(parents=True)
 
     raw_env = CentralNavigationEnv(scenario="random_parallel")
+
     env = Monitor(
         raw_env,
-        filename=str(output / "training"),
+        filename=str(OUTPUT / "training.monitor.csv"),
         info_keywords=(
-            "team_success", "robots_reached",
-            "boundary_violation", "timeout",
+            "team_success",
+            "robots_reached",
+            "boundary_violation",
+            "timeout",
         ),
     )
-    model = PPO.load(str(source), env=env, device="cpu")
+
+    model = PPO.load(
+        str(SOURCE),
+        env=env,
+        device="cpu",
+        learning_rate=LEARNING_RATE,
+        verbose=1,
+    )
+
+    # The checkpoint includes optimizer state. Set its current LR too.
+    # PPO will subsequently use the overridden learning-rate schedule.
+    for group in model.policy.optimizer.param_groups:
+        group["lr"] = LEARNING_RATE
+
+    actual_lr = float(model.lr_schedule(1.0))
+    if abs(actual_lr - LEARNING_RATE) > 1e-12:
+        raise RuntimeError(f"Unexpected learning-rate schedule: {actual_lr}")
+
     initial_steps = int(model.num_timesteps)
+
+    if initial_steps != 307_200:
+        raise RuntimeError(
+            f"Expected the 307200-step checkpoint; found {initial_steps}."
+        )
+
+    if BLOCK_STEPS % (model.n_steps * model.n_envs) != 0:
+        raise ValueError("BLOCK_STEPS must contain complete PPO rollouts.")
+
+    config = {
+        "source_checkpoint": str(SOURCE),
+        "initial_steps": initial_steps,
+        "learning_rate": LEARNING_RATE,
+        "block_steps": BLOCK_STEPS,
+        "number_of_blocks": NUMBER_OF_BLOCKS,
+        "validation_seeds": VALIDATION_SEEDS,
+        "training_block_seeds": [
+            200 + block for block in range(1, NUMBER_OF_BLOCKS + 1)
+        ],
+        "training_scenario": "random_parallel",
+        "n_steps": model.n_steps,
+        "batch_size": model.batch_size,
+        "n_epochs": model.n_epochs,
+        "gamma": model.gamma,
+        "gae_lambda": model.gae_lambda,
+        "ent_coef": model.ent_coef,
+        "scope": (
+            "Development experiment using repeated validation scenarios. "
+            "Not a held-out test or a multi-training-seed comparison."
+        ),
+    }
+    save_json(OUTPUT / "config.json", config)
 
     history = []
     best_score = None
+    best_steps = None
+    training_seconds = 0.0
+    experiment_start = time.perf_counter()
 
     def validate(label):
-        nonlocal best_score
+        nonlocal best_score, best_steps
 
         rows = [
-            rollout(raw_env, "random_parallel", seed, model)
-            for seed in seeds
+            rollout(
+                raw_env,
+                scenario="random_parallel",
+                seed=seed,
+                model=model,
+            )
+            for seed in VALIDATION_SEEDS
         ]
-        summary = summarize(rows)
-        fixed = rollout(raw_env, "parallel", 42, model)
 
-        # Prioritize completing the whole team, then individual arrivals.
-        # Remaining distance breaks otherwise equal scores.
-        mean_distance = sum(
-            summary["mean_final_goal_distances_m"]
-        ) / raw_env.n
-        score = (
-            summary["team_success_count"],
-            summary["mean_robots_reached"],
-            -mean_distance,
+        summary = summarize(rows)
+
+        fixed = rollout(
+            raw_env,
+            scenario="parallel",
+            seed=42,
+            model=model,
         )
 
         record = {
@@ -79,71 +146,101 @@ def main():
             "fixed_scenario": fixed,
             "episodes": rows,
         }
-        history.append(record)
+
+        # Prioritize team success, then arrivals, then final distance.
+        distances = summary["mean_final_goal_distances_m"]
+        score = (
+            summary["team_success_count"],
+            summary["mean_robots_reached"],
+            -sum(distances) / len(distances),
+        )
 
         if best_score is None or score > best_score:
             best_score = score
-            model.save(str(output / "best_model"))
-            (output / "best_results.json").write_text(
-                json.dumps(record, indent=2) + "\n"
-            )
-            print("Saved new best validation checkpoint.", flush=True)
+            best_steps = int(model.num_timesteps)
+            model.save(str(OUTPUT / "best_model.zip"))
+            save_json(OUTPUT / "best_results.json", record)
+            print(f"NEW BEST CHECKPOINT: {best_steps}", flush=True)
 
-        (output / "validation_history.json").write_text(
-            json.dumps(history, indent=2) + "\n"
+        history.append(record)
+        save_json(OUTPUT / "validation_history.json", history)
+
+        print(
+            f"VALIDATION | Steps={model.num_timesteps} | "
+            f"success={summary['team_success_count']}/{len(rows)} | "
+            f"arrivals={summary['mean_robots_reached']:.2f}/3 | "
+            f"boundary={summary['boundary_count']} | "
+            f"timeouts={summary['timeout_count']} | "
+            f"fixed_success={fixed['team_success']}",
+            flush=True,
         )
 
-        print(json.dumps({
-            "label": label,
-            "cumulative_steps": int(model.num_timesteps),
-            "randomized_validation": summary,
-            "fixed_success": fixed["team_success"],
-        }, indent=2), flush=True)
+    print(
+        f"STARTING LOW-LR EXPERIMENT\n"
+        f"Source: {SOURCE}\n"
+        f"Initial steps: {initial_steps}\n"
+        f"Learning rate: {actual_lr}\n"
+        f"Output: {OUTPUT}",
+        flush=True,
+    )
 
-    # Establish the starting checkpoint's score.
-    validate("before_continuation")
-    started = time.perf_counter()
+    # Include the starting policy in best-checkpoint selection.
+    validate("before_training")
 
-    for block in range(1, blocks + 1):
-        # Evaluation changed the simulator state. Clear PPO's cached
-        # observation, reset the Monitor, and seed the next training stream.
+    for block in range(1, NUMBER_OF_BLOCKS + 1):
+        print(
+            f"\nTRAINING BLOCK {block}/{NUMBER_OF_BLOCKS}",
+            flush=True,
+        )
+
+        # Validation changes the shared simulator state.
+        # Force a fresh training reset instead of reusing cached observations.
         model.set_env(env, force_reset=True)
         model.set_random_seed(200 + block)
-        env.reset(seed=200 + block)
 
-        print(f"\nTRAINING BLOCK {block}/{blocks}", flush=True)
+        started = time.perf_counter()
         model.learn(
-            total_timesteps=block_steps,
+            total_timesteps=BLOCK_STEPS,
             reset_num_timesteps=False,
         )
+        training_seconds += time.perf_counter() - started
 
-        model.save(str(output / "latest_model"))
+        model.save(str(OUTPUT / "latest_model.zip"))
         validate(f"after_block_{block}")
 
     run_summary = {
-        "source_checkpoint": str(source),
+        "source_checkpoint": str(SOURCE),
         "initial_steps": initial_steps,
         "final_steps": int(model.num_timesteps),
         "additional_steps": int(model.num_timesteps) - initial_steps,
-        "training_and_validation_wall_seconds": (
-            time.perf_counter() - started
-        ),
-        "validation_seeds": seeds,
-        "best_checkpoint": str(output / "best_model.zip"),
-        "latest_checkpoint": str(output / "latest_model.zip"),
-        "scope": "Development validation; not final paper testing.",
+        "learning_rate": LEARNING_RATE,
+        "training_wall_seconds": training_seconds,
+        "total_wall_seconds": time.perf_counter() - experiment_start,
+        "best_steps": best_steps,
+        "best_checkpoint": str(OUTPUT / "best_model.zip"),
+        "latest_checkpoint": str(OUTPUT / "latest_model.zip"),
+        "validation_seeds": VALIDATION_SEEDS,
+        "scope": config["scope"],
     }
-    (output / "run_summary.json").write_text(
-        json.dumps(run_summary, indent=2) + "\n"
-    )
 
-    print("\nCONTINUATION COMPLETE", flush=True)
-    print(json.dumps(run_summary, indent=2), flush=True)
+    save_json(OUTPUT / "run_summary.json", run_summary)
     env.close()
+
+    print("\nLOW-LR EXPERIMENT COMPLETE", flush=True)
+    print(json.dumps(run_summary, indent=2), flush=True)
 
 
 if __name__ == "__main__":
+    exit_code = 0
     try:
         main()
+    except BaseException:
+        exit_code = 1
+        traceback.print_exc()
     finally:
+        # Flush errors/results before Isaac Sim shuts down.
+        sys.stdout.flush()
+        sys.stderr.flush()
         simulation_app.close()
+
+    sys.exit(exit_code)
