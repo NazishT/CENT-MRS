@@ -3,6 +3,7 @@
 Modes:
     parallel: original fixed task
     random_parallel: randomized starts, goals, and headings
+    random_heading: randomized parallel positions with full-range headings
     head_on: deliberate collision-detection scenario
 
 Running this file checks the environment and evaluates the saved fixed-task
@@ -175,7 +176,7 @@ class CentralNavigationEnv(gym.Env):
             ])
             self.headings = np.array([0.0, 0.6, -0.6])
 
-        elif scenario == "random_parallel":
+        elif scenario in ("random_parallel", "random_heading"):
             lanes = np.array([-2.0, 0.0, 2.0])
             self.positions = np.column_stack([
                 self.np_random.uniform(-3.5, -2.5, self.n),
@@ -185,7 +186,12 @@ class CentralNavigationEnv(gym.Env):
                 self.np_random.uniform(2.5, 3.5, self.n),
                 lanes + self.np_random.uniform(-0.25, 0.25, self.n),
             ])
-            self.headings = self.np_random.uniform(-0.6, 0.6, self.n)
+            heading_limit = (
+                math.pi if scenario == "random_heading" else 0.6
+            )
+            self.headings = self.np_random.uniform(
+                -heading_limit, heading_limit, self.n
+            )
 
         elif scenario == "head_on":
             self.positions = np.array([
@@ -387,6 +393,43 @@ def main():
     assert not np.array_equal(first, different)
     assert env.observation_space.contains(different)
     print("PASS: original scenarios and randomized resets", flush=True)
+
+    # Validate the new scenario before using it for PPO training.
+    recovery_rows = []
+    for seed in range(20000, 20020):
+        recovery = rollout(env, "random_heading", seed)
+        recovery_rows.append(recovery)
+        print(
+            f"Heading baseline | seed={seed} | "
+            f"arrivals={recovery['robots_reached']}/3 | "
+            f"success={recovery['team_success']} | "
+            f"collision={recovery['collision_pair']} | "
+            f"boundary={recovery['boundary_violation']} | "
+            f"time={recovery['simulation_seconds']:.2f}s",
+            flush=True,
+        )
+
+    recovery_summary = summarize(recovery_rows)
+    recovery_output = project / "outputs/random_heading_check"
+    recovery_output.mkdir(parents=True, exist_ok=True)
+    (recovery_output / "results.json").write_text(
+        json.dumps({
+            "scenario": "random_heading",
+            "controller": "baseline",
+            "validation_seeds": list(range(20000, 20020)),
+            "summary": recovery_summary,
+            "episodes": recovery_rows,
+        }, indent=2) + "\n"
+    )
+
+    print("\nHEADING BASELINE SUMMARY", flush=True)
+    print(json.dumps(recovery_summary, indent=2), flush=True)
+
+    assert recovery_summary["team_success_count"] == 20, (
+        "Heading baseline did not pass all 20 scenarios. "
+        "Inspect outputs/random_heading_check/results.json before training."
+    )
+    print("PASS: full-range heading baseline, 20/20", flush=True)
 
     # These seeds are a development/validation set, not a final paper test set.
     seeds = list(range(10000, 10020))

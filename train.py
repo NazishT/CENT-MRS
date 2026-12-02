@@ -1,10 +1,5 @@
-from pathlib import Path
-import json
-import sys
-import time
-import traceback
+"""Train fresh centralized PPO with full-range initial headings."""
 
-# Import navigation first: it initializes Isaac Sim.
 from navigation import (
     CentralNavigationEnv,
     simulation_app,
@@ -12,43 +7,45 @@ from navigation import (
     summarize,
 )
 
+import json
+import sys
+import time
+import traceback
+from pathlib import Path
+
 from stable_baselines3 import PPO
 from stable_baselines3.common.monitor import Monitor
 
 
 ROOT = Path(__file__).resolve().parent
-
-SOURCE = ROOT / "outputs/ppo_parallel_300k/model.zip"
-OUTPUT = ROOT / "outputs/ppo_random_parallel_low_lr"
+OUTPUT = ROOT / "outputs/ppo_random_heading"
 
 LEARNING_RATE = 1e-4
-BLOCK_STEPS = 25_600
-NUMBER_OF_BLOCKS = 4
-VALIDATION_SEEDS = list(range(10_000, 10_020))
+BLOCK_STEPS = 51_200
+NUMBER_OF_BLOCKS = 6
+TRAINING_SEED = 42
+
+VALIDATION_SEEDS = {
+    "random_parallel": list(range(10000, 10020)),
+    "random_heading": list(range(20000, 20020)),
+}
 
 
 def save_json(path, data):
-    # Replace only after the complete JSON has been written.
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(data, indent=2) + "\n")
     temporary.replace(path)
 
 
 def main():
-    if not SOURCE.is_file():
-        raise FileNotFoundError(f"Starting checkpoint missing: {SOURCE}")
-
-    # Protect previous experiment results from accidental overwriting.
     if OUTPUT.exists():
         raise FileExistsError(
-            f"Output directory already exists: {OUTPUT}\n"
-            "Inspect its contents before restarting this experiment."
+            f"Output folder already exists: {OUTPUT}\n"
+            "Inspect it before restarting; previous results will not be overwritten."
         )
-
     OUTPUT.mkdir(parents=True)
 
-    raw_env = CentralNavigationEnv(scenario="random_parallel")
-
+    raw_env = CentralNavigationEnv(scenario="random_heading")
     env = Monitor(
         raw_env,
         filename=str(OUTPUT / "training.monitor.csv"),
@@ -60,53 +57,51 @@ def main():
         ),
     )
 
-    model = PPO.load(
-        str(SOURCE),
-        env=env,
-        device="cpu",
+    # Fresh weights and optimizer: no checkpoint is loaded.
+    model = PPO(
+        "MlpPolicy",
+        env,
         learning_rate=LEARNING_RATE,
+        n_steps=512,
+        batch_size=128,
+        n_epochs=10,
+        gamma=0.99,
+        gae_lambda=0.95,
+        clip_range=0.2,
+        ent_coef=0.01,
+        policy_kwargs={"net_arch": [128, 128]},
+        seed=TRAINING_SEED,
+        device="cpu",
         verbose=1,
     )
 
-    # The checkpoint includes optimizer state. Set its current LR too.
-    # PPO will subsequently use the overridden learning-rate schedule.
-    for group in model.policy.optimizer.param_groups:
-        group["lr"] = LEARNING_RATE
-
-    actual_lr = float(model.lr_schedule(1.0))
-    if abs(actual_lr - LEARNING_RATE) > 1e-12:
-        raise RuntimeError(f"Unexpected learning-rate schedule: {actual_lr}")
-
-    initial_steps = int(model.num_timesteps)
-
-    if initial_steps != 307_200:
-        raise RuntimeError(
-            f"Expected the 307200-step checkpoint; found {initial_steps}."
-        )
-
-    if BLOCK_STEPS % (model.n_steps * model.n_envs) != 0:
-        raise ValueError("BLOCK_STEPS must contain complete PPO rollouts.")
-
     config = {
-        "source_checkpoint": str(SOURCE),
-        "initial_steps": initial_steps,
+        "initialization": "fresh",
+        "training_scenario": "random_heading",
+        "training_seed": TRAINING_SEED,
+        "training_block_reset_seeds": [
+            1000 + block for block in range(1, NUMBER_OF_BLOCKS + 1)
+        ],
         "learning_rate": LEARNING_RATE,
         "block_steps": BLOCK_STEPS,
         "number_of_blocks": NUMBER_OF_BLOCKS,
+        "planned_training_steps": BLOCK_STEPS * NUMBER_OF_BLOCKS,
+        "n_steps": 512,
+        "batch_size": 128,
+        "n_epochs": 10,
+        "gamma": 0.99,
+        "gae_lambda": 0.95,
+        "clip_range": 0.2,
+        "ent_coef": 0.01,
+        "net_arch": [128, 128],
         "validation_seeds": VALIDATION_SEEDS,
-        "training_block_seeds": [
-            200 + block for block in range(1, NUMBER_OF_BLOCKS + 1)
-        ],
-        "training_scenario": "random_parallel",
-        "n_steps": model.n_steps,
-        "batch_size": model.batch_size,
-        "n_epochs": model.n_epochs,
-        "gamma": model.gamma,
-        "gae_lambda": model.gae_lambda,
-        "ent_coef": model.ent_coef,
+        "selection_rule": (
+            "Combined team successes across both validation sets; "
+            "then combined mean arrivals; then lower mean final distance."
+        ),
         "scope": (
-            "Development experiment using repeated validation scenarios. "
-            "Not a held-out test or a multi-training-seed comparison."
+            "Single training seed, repeated development validation. "
+            "Not a held-out test or a controlled causal comparison."
         ),
     }
     save_json(OUTPUT / "config.json", config)
@@ -120,39 +115,51 @@ def main():
     def validate(label):
         nonlocal best_score, best_steps
 
-        rows = [
-            rollout(
-                raw_env,
-                scenario="random_parallel",
-                seed=seed,
-                model=model,
-            )
-            for seed in VALIDATION_SEEDS
-        ]
-
-        summary = summarize(rows)
-
-        fixed = rollout(
-            raw_env,
-            scenario="parallel",
-            seed=42,
-            model=model,
-        )
-
         record = {
             "label": label,
             "cumulative_steps": int(model.num_timesteps),
-            "randomized_validation": summary,
-            "fixed_scenario": fixed,
-            "episodes": rows,
+            "validation": {},
+            "episodes": {},
         }
 
-        # Prioritize team success, then arrivals, then final distance.
-        distances = summary["mean_final_goal_distances_m"]
+        for scenario, seeds in VALIDATION_SEEDS.items():
+            rows = [
+                rollout(raw_env, scenario, seed, model)
+                for seed in seeds
+            ]
+            summary = summarize(rows)
+            record["validation"][scenario] = summary
+            record["episodes"][scenario] = rows
+
+            print(
+                f"VALIDATION | Steps={model.num_timesteps} | "
+                f"scenario={scenario} | "
+                f"success={summary['team_success_count']}/{len(seeds)} | "
+                f"arrivals={summary['mean_robots_reached']:.2f}/3 | "
+                f"collision={summary['collision_count']} | "
+                f"boundary={summary['boundary_count']} | "
+                f"timeouts={summary['timeout_count']}",
+                flush=True,
+            )
+
+        fixed = rollout(raw_env, "parallel", 42, model)
+        record["fixed_scenario"] = fixed
+
+        print(
+            f"FIXED | Steps={model.num_timesteps} | "
+            f"success={fixed['team_success']} | "
+            f"arrivals={fixed['robots_reached']}/3",
+            flush=True,
+        )
+
+        summaries = list(record["validation"].values())
         score = (
-            summary["team_success_count"],
-            summary["mean_robots_reached"],
-            -sum(distances) / len(distances),
+            sum(s["team_success_count"] for s in summaries),
+            sum(s["mean_robots_reached"] for s in summaries),
+            -sum(
+                sum(s["mean_final_goal_distances_m"]) / raw_env.n
+                for s in summaries
+            ),
         )
 
         if best_score is None or score > best_score:
@@ -160,31 +167,23 @@ def main():
             best_steps = int(model.num_timesteps)
             model.save(str(OUTPUT / "best_model.zip"))
             save_json(OUTPUT / "best_results.json", record)
-            print(f"NEW BEST CHECKPOINT: {best_steps}", flush=True)
+            print(
+                f"NEW BEST CHECKPOINT | Steps={best_steps} | "
+                f"combined_success={score[0]}/40",
+                flush=True,
+            )
 
         history.append(record)
         save_json(OUTPUT / "validation_history.json", history)
 
-        print(
-            f"VALIDATION | Steps={model.num_timesteps} | "
-            f"success={summary['team_success_count']}/{len(rows)} | "
-            f"arrivals={summary['mean_robots_reached']:.2f}/3 | "
-            f"boundary={summary['boundary_count']} | "
-            f"timeouts={summary['timeout_count']} | "
-            f"fixed_success={fixed['team_success']}",
-            flush=True,
-        )
-
     print(
-        f"STARTING LOW-LR EXPERIMENT\n"
-        f"Source: {SOURCE}\n"
-        f"Initial steps: {initial_steps}\n"
-        f"Learning rate: {actual_lr}\n"
+        "\nSTARTING FRESH HEADING TRAINING\n"
+        f"Learning rate: {LEARNING_RATE}\n"
+        f"Planned training steps: {BLOCK_STEPS * NUMBER_OF_BLOCKS}\n"
         f"Output: {OUTPUT}",
         flush=True,
     )
 
-    # Include the starting policy in best-checkpoint selection.
     validate("before_training")
 
     for block in range(1, NUMBER_OF_BLOCKS + 1):
@@ -193,10 +192,10 @@ def main():
             flush=True,
         )
 
-        # Validation changes the shared simulator state.
-        # Force a fresh training reset instead of reusing cached observations.
+        # Evaluation uses the same simulator. Discard cached observations
+        # and seed the next reset before returning to training.
         model.set_env(env, force_reset=True)
-        model.set_random_seed(200 + block)
+        model.get_env().seed(1000 + block)
 
         started = time.perf_counter()
         model.learn(
@@ -205,29 +204,26 @@ def main():
         )
         training_seconds += time.perf_counter() - started
 
+        # Save before evaluation so this training block is preserved.
         model.save(str(OUTPUT / "latest_model.zip"))
         validate(f"after_block_{block}")
 
-    run_summary = {
-        "source_checkpoint": str(SOURCE),
-        "initial_steps": initial_steps,
-        "final_steps": int(model.num_timesteps),
-        "additional_steps": int(model.num_timesteps) - initial_steps,
-        "learning_rate": LEARNING_RATE,
-        "training_wall_seconds": training_seconds,
-        "total_wall_seconds": time.perf_counter() - experiment_start,
-        "best_steps": best_steps,
-        "best_checkpoint": str(OUTPUT / "best_model.zip"),
-        "latest_checkpoint": str(OUTPUT / "latest_model.zip"),
-        "validation_seeds": VALIDATION_SEEDS,
-        "scope": config["scope"],
-    }
+        save_json(OUTPUT / "run_summary.json", {
+            "completed": block == NUMBER_OF_BLOCKS,
+            "completed_blocks": block,
+            "cumulative_training_steps": int(model.num_timesteps),
+            "training_wall_seconds": training_seconds,
+            "total_wall_seconds": time.perf_counter() - experiment_start,
+            "best_steps": best_steps,
+            "best_checkpoint": str(OUTPUT / "best_model.zip"),
+            "latest_checkpoint": str(OUTPUT / "latest_model.zip"),
+            "scope": config["scope"],
+        })
 
-    save_json(OUTPUT / "run_summary.json", run_summary)
     env.close()
-
-    print("\nLOW-LR EXPERIMENT COMPLETE", flush=True)
-    print(json.dumps(run_summary, indent=2), flush=True)
+    print("\nHEADING TRAINING COMPLETE", flush=True)
+    print(f"Best checkpoint steps: {best_steps}", flush=True)
+    print(f"Files saved in: {OUTPUT}", flush=True)
 
 
 if __name__ == "__main__":
@@ -238,9 +234,7 @@ if __name__ == "__main__":
         exit_code = 1
         traceback.print_exc()
     finally:
-        # Flush errors/results before Isaac Sim shuts down.
         sys.stdout.flush()
         sys.stderr.flush()
         simulation_app.close()
-
     sys.exit(exit_code)

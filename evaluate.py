@@ -19,11 +19,11 @@ import matplotlib.pyplot as plt
 
 ROOT = Path(__file__).resolve().parent
 CHECKPOINTS = {
-    "starting_307200": ROOT / "outputs/ppo_parallel_300k/model.zip",
-    "best_384000": ROOT / "outputs/ppo_random_parallel_low_lr/best_model.zip",
-    "latest_409600": ROOT / "outputs/ppo_random_parallel_low_lr/latest_model.zip",
+    "heading_best_204800": ROOT / "outputs/ppo_random_heading/best_model.zip",
+    "heading_latest_307200": ROOT / "outputs/ppo_random_heading/latest_model.zip",
 }
-SEEDS = list(range(10000, 10020))
+SEEDS = list(range(20000, 20020))
+
 TAIL_SECONDS = 5.0
 
 # Descriptive diagnostic thresholds, not changes to the environment.
@@ -36,7 +36,7 @@ def write_json(path, data):
 
 
 def run_episode(env, model, seed):
-    obs, _ = env.reset(seed=seed, options={"scenario": "random_parallel"})
+    obs, _ = env.reset(seed=seed, options={"scenario": "random_heading"})
     initial = {
         "starts": env.positions.tolist(),
         "goals": env.goals.tolist(),
@@ -256,10 +256,10 @@ def main():
 
     # Separate output data for each diagnostic run; source files stay unchanged.
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    output = ROOT / "outputs/low_lr_diagnostics" / stamp
+    output = ROOT / "outputs/heading_diagnostics" / stamp
     output.mkdir(parents=True, exist_ok=False)
 
-    env = CentralNavigationEnv(scenario="random_parallel")
+    env = CentralNavigationEnv(scenario="random_heading")
     summaries = {}
     robot_rows = []
     reference_states = {}
