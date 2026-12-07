@@ -1,26 +1,28 @@
-"""CENT-MRS centralized three-robot navigation.
+"""CENT-MRS: collective target visitation in an open warehouse.
 
-Scenarios:
-    parallel: fixed starts, goals, and headings
-    random_parallel: randomized parallel positions and limited headings
-    random_heading: randomized parallel positions and full-range headings
-    head_on: deliberate collision-detection scenario
+Three centrally controlled unicycle robots visit three shared targets.
+Any robot may visit any target. Each target counts once.
+Robots remain movable after visits.
 
-Observation modes:
-    legacy: original 21-value observation, compatible with existing models
-    goal_relative: 27 values with scaled geometry and body-frame goal offsets
+This stage verifies task semantics before PPO training.
+Reward: first visits + completion - elapsed time - failures.
+Distance-progress shaping is not enabled yet.
 
-Motion is kinematic. Collision detection is geometric.
+Old assigned-goal checkpoints and training/evaluation scripts are
+not compatible with this task interface.
 """
 
 from isaacsim import SimulationApp
 
 simulation_app = SimulationApp({"headless": True})
 
+import itertools
 import json
 import math
+import os
 import sys
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 
 import gymnasium as gym
@@ -38,30 +40,64 @@ class CentralNavigationEnv(gym.Env):
     def __init__(
         self,
         scenario="parallel",
-        observation_mode="legacy",
+        observation_mode="collective",
     ):
         super().__init__()
 
+        if observation_mode != "collective":
+            raise ValueError(
+                "This environment uses collective target visitation. "
+                "Use observation_mode='collective'; old policies are "
+                "not compatible."
+            )
+
         self.default_scenario = scenario
+        self.observation_mode = observation_mode
+        self.task_version = "collective_visitation_v1"
+
         self.n = 3
+        self.num_targets = 3
         self.radius = 0.30
         self.height = 0.25
         self.half_size = 5.0
         self.goal_tolerance = 0.20
         self.max_speed = 0.40
         self.max_turn = 1.20
+
         self.physics_dt = 1.0 / 60.0
         self.substeps = 6
         self.control_dt = self.physics_dt * self.substeps
         self.max_steps = 400
 
+        self.visit_bonus = 5.0
+        self.completion_bonus = 10.0
+        self.time_cost_per_second = 0.1
+        self.failure_penalty = 20.0
+
         self.action_space = spaces.Box(
-            -1.0,
-            1.0,
+            -1.0, 1.0,
             shape=(2 * self.n,),
             dtype=np.float32,
         )
-        self.set_observation_mode(observation_mode)
+
+        # Robot block: x/5, y/5, cos(theta), sin(theta), for each robot.
+        # Target block: x/5, y/5, visited, for each target.
+        # Final scalar: remaining control-step budget.
+        # Total: 3*4 + 3*3 + 1 = 22.
+        low = (
+            [-np.inf, -np.inf, -1, -1] * self.n
+            + [-np.inf, -np.inf, 0] * self.num_targets
+            + [0]
+        )
+        high = (
+            [np.inf, np.inf, 1, 1] * self.n
+            + [np.inf, np.inf, 1] * self.num_targets
+            + [1]
+        )
+        self.observation_space = spaces.Box(
+            np.asarray(low, dtype=np.float32),
+            np.asarray(high, dtype=np.float32),
+        )
 
         self.world = World(
             stage_units_in_meters=1.0,
@@ -72,15 +108,16 @@ class CentralNavigationEnv(gym.Env):
 
         stage = self.world.stage
         self.robot_handles = []
-        self.goal_handles = []
+        self.target_handles = []
+        self.target_colors = []
 
-        colors = [
+        robot_colors = [
             (0.15, 0.45, 0.95),
             (0.15, 0.75, 0.30),
             (0.95, 0.35, 0.15),
         ]
 
-        for i, color in enumerate(colors):
+        for i, color in enumerate(robot_colors):
             root = UsdGeom.Xform.Define(
                 stage, f"/World/Robot_{i}"
             )
@@ -107,216 +144,181 @@ class CentralNavigationEnv(gym.Env):
                 Gf.Vec3f(0.18, 0.08, 0.06)
             )
 
-            goal = UsdGeom.Cylinder.Define(
-                stage, f"/World/Goal_{i}"
+        # Shared targets use the same color; colors imply no ownership.
+        for j in range(self.num_targets):
+            target = UsdGeom.Cylinder.Define(
+                stage, f"/World/Target_{j}"
             )
-            goal.CreateRadiusAttr(self.goal_tolerance)
-            goal.CreateHeightAttr(0.015)
-            goal.CreateDisplayColorAttr([Gf.Vec3f(*color)])
-            self.goal_handles.append(goal.AddTranslateOp())
+            target.CreateRadiusAttr(self.goal_tolerance)
+            target.CreateHeightAttr(0.015)
+            self.target_colors.append(
+                target.CreateDisplayColorAttr(
+                    [Gf.Vec3f(0.95, 0.80, 0.15)]
+                )
+            )
+            self.target_handles.append(target.AddTranslateOp())
 
         self.world.reset()
         self.done = True
-
-    def set_observation_mode(self, mode):
-        """Select observation layout.
-
-        Used during initialization and standalone checks.
-        Do not switch modes while a model is attached.
-        """
-        if mode not in ("legacy", "goal_relative"):
-            raise ValueError(f"Unknown observation mode: {mode}")
-
-        self.observation_mode = mode
-
-        low_per_robot = [
-            -np.inf, -np.inf,
-            -1, -1,
-            -np.inf, -np.inf,
-            0,
-        ]
-        high_per_robot = [
-            np.inf, np.inf,
-            1, 1,
-            np.inf, np.inf,
-            1,
-        ]
-
-        if mode == "goal_relative":
-            low_per_robot += [-np.inf, -np.inf]
-            high_per_robot += [np.inf, np.inf]
-
-        self.observation_space = spaces.Box(
-            low=np.tile(
-                low_per_robot, self.n
-            ).astype(np.float32),
-            high=np.tile(
-                high_per_robot, self.n
-            ).astype(np.float32),
-        )
 
     @staticmethod
     def wrap(angle):
         return np.arctan2(np.sin(angle), np.cos(angle))
 
-    def sync_scene(self):
-        for i, (translate, rotate) in enumerate(
-            self.robot_handles
-        ):
-            translate.Set(
-                Gf.Vec3d(
-                    float(self.positions[i, 0]),
-                    float(self.positions[i, 1]),
-                    self.height / 2,
-                )
-            )
-            rotate.Set(
-                float(np.degrees(self.headings[i]))
-            )
-            self.goal_handles[i].Set(
-                Gf.Vec3d(
-                    float(self.goals[i, 0]),
-                    float(self.goals[i, 1]),
-                    0.01,
-                )
-            )
+    def distance_matrix(self):
+        # Rows: robots. Columns: targets.
+        return np.linalg.norm(
+            self.positions[:, None, :]
+            - self.targets[None, :, :],
+            axis=2,
+        )
 
     def observation(self):
-        delta = self.goals - self.positions
-        cosine = np.cos(self.headings)
-        sine = np.sin(self.headings)
-
-        if self.observation_mode == "legacy":
-            # Original layout and scaling are preserved.
-            return np.column_stack([
-                self.positions,
-                cosine,
-                sine,
-                delta,
-                self.arrived.astype(float),
-            ]).reshape(-1).astype(np.float32)
-
-        # Rotate goal displacement into each robot's heading frame.
-        forward = (
-            cosine * delta[:, 0]
-            + sine * delta[:, 1]
-        )
-        lateral = (
-            -sine * delta[:, 0]
-            + cosine * delta[:, 1]
-        )
-
-        distance_scale = 2.0 * self.half_size
-
-        # Nine values per robot:
-        # x/5, y/5, cos(theta), sin(theta), dx/10, dy/10,
-        # arrived, forward/10, lateral/10.
-        return np.column_stack([
+        robot_state = np.column_stack([
             self.positions / self.half_size,
-            cosine,
-            sine,
-            delta / distance_scale,
-            self.arrived.astype(float),
-            forward / distance_scale,
-            lateral / distance_scale,
-        ]).reshape(-1).astype(np.float32)
+            np.cos(self.headings),
+            np.sin(self.headings),
+        ]).reshape(-1)
+
+        target_state = np.column_stack([
+            self.targets / self.half_size,
+            self.visited.astype(float),
+        ]).reshape(-1)
+
+        remaining = max(0.0, 1.0 - self.steps / self.max_steps)
+
+        return np.concatenate([
+            robot_state,
+            target_state,
+            [remaining],
+        ]).astype(np.float32)
+
+    def sync_scene(self):
+        for i, (translate, rotate) in enumerate(self.robot_handles):
+            translate.Set(Gf.Vec3d(
+                float(self.positions[i, 0]),
+                float(self.positions[i, 1]),
+                self.height / 2,
+            ))
+            rotate.Set(float(np.degrees(self.headings[i])))
+
+        for j, translate in enumerate(self.target_handles):
+            translate.Set(Gf.Vec3d(
+                float(self.targets[j, 0]),
+                float(self.targets[j, 1]),
+                0.01,
+            ))
+            color = (
+                Gf.Vec3f(0.35, 0.35, 0.35)
+                if self.visited[j]
+                else Gf.Vec3f(0.95, 0.80, 0.15)
+            )
+            self.target_colors[j].Set([color])
 
     def collision(self):
         for i in range(self.n):
             for j in range(i + 1, self.n):
-                separation = np.linalg.norm(
+                if np.linalg.norm(
                     self.positions[i] - self.positions[j]
-                )
-                if separation <= 2 * self.radius:
+                ) <= 2 * self.radius:
                     return [i, j]
         return None
 
+    def update_visits(self):
+        reached = self.distance_matrix() <= self.goal_tolerance
+        new_targets = np.flatnonzero(
+            (~self.visited) & reached.any(axis=0)
+        )
+
+        for j in new_targets:
+            # Deterministic bookkeeping if several robots reach together.
+            robot = int(np.flatnonzero(reached[:, j])[0])
+            self.visited[j] = True
+            self.first_visitor[j] = robot
+            self.visit_times[j] = self.elapsed
+
+        return new_targets.tolist()
+
     def info(self):
+        success = bool(
+            self.visited.all()
+            and self.collision_pair is None
+            and not self.boundary
+        )
+
         return {
-            "team_success": bool(
-                self.arrived.all()
-                and self.collision_pair is None
-                and not self.boundary
-            ),
-            "robots_reached": int(self.arrived.sum()),
+            "task_version": self.task_version,
+            "team_success": success,
+            "targets_visited": int(self.visited.sum()),
+            "target_count": self.num_targets,
+            "coverage": float(self.visited.mean()),
+            "visited_targets": self.visited.tolist(),
+            "first_visitor": [
+                None if i < 0 else int(i)
+                for i in self.first_visitor
+            ],
+            "target_visit_times_seconds": [
+                None if np.isnan(t) else float(t)
+                for t in self.visit_times
+            ],
+            "new_target_ids": list(self.new_target_ids),
+            "new_targets_count": len(self.new_target_ids),
             "collision_pair": self.collision_pair,
             "boundary_violation": self.boundary,
             "timeout": self.timeout,
             "control_steps": self.steps,
             "simulation_seconds": self.elapsed,
-            "final_goal_distances_m": np.linalg.norm(
-                self.goals - self.positions, axis=1
-            ).tolist(),
+            "completion_time_seconds": (
+                float(self.visit_times.max()) if success else None
+            ),
+            # Visited targets can be far away after a robot leaves.
+            # These distances are not a coverage measure.
+            "nearest_robot_distances_m": (
+                self.distance_matrix().min(axis=0).tolist()
+            ),
             "path_lengths_m": self.path_lengths.tolist(),
+            "total_team_distance_m": float(self.path_lengths.sum()),
+            "reward_terms": dict(self.reward_terms),
         }
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
-
         scenario = (options or {}).get(
             "scenario", self.default_scenario
         )
 
         if scenario == "parallel":
             self.positions = np.array([
-                [-3.0, -2.0],
-                [-3.0, 0.0],
-                [-3.0, 2.0],
+                [-3.0, -2.0], [-3.0, 0.0], [-3.0, 2.0]
             ])
-            self.goals = np.array([
-                [3.0, -2.0],
-                [3.0, 0.0],
-                [3.0, 2.0],
+            self.targets = np.array([
+                [3.0, -2.0], [3.0, 0.0], [3.0, 2.0]
             ])
             self.headings = np.array([0.0, 0.6, -0.6])
 
-        elif scenario in (
-            "random_parallel",
-            "random_heading",
-        ):
+        elif scenario in ("random_parallel", "random_heading"):
             lanes = np.array([-2.0, 0.0, 2.0])
-
             self.positions = np.column_stack([
                 self.np_random.uniform(-3.5, -2.5, self.n),
+                lanes + self.np_random.uniform(-0.25, 0.25, self.n),
+            ])
+            self.targets = np.column_stack([
+                self.np_random.uniform(2.5, 3.5, self.num_targets),
                 lanes + self.np_random.uniform(
-                    -0.25, 0.25, self.n
+                    -0.25, 0.25, self.num_targets
                 ),
             ])
-            self.goals = np.column_stack([
-                self.np_random.uniform(2.5, 3.5, self.n),
-                lanes + self.np_random.uniform(
-                    -0.25, 0.25, self.n
-                ),
-            ])
-
-            heading_limit = (
-                math.pi
-                if scenario == "random_heading"
-                else 0.6
-            )
+            limit = math.pi if scenario == "random_heading" else 0.6
             self.headings = self.np_random.uniform(
-                -heading_limit, heading_limit, self.n
+                -limit, limit, self.n
             )
-
-        elif scenario == "head_on":
-            self.positions = np.array([
-                [-2.0, 0.0],
-                [2.0, 0.0],
-                [-3.0, 3.0],
-            ])
-            self.goals = np.array([
-                [2.0, 0.0],
-                [-2.0, 0.0],
-                [3.0, 3.0],
-            ])
-            self.headings = np.array([
-                0.0, math.pi, 0.0
-            ])
-
         else:
             raise ValueError(f"Unknown scenario: {scenario}")
 
-        self.arrived = np.zeros(self.n, dtype=bool)
+        self.visited = np.zeros(self.num_targets, dtype=bool)
+        self.first_visitor = np.full(self.num_targets, -1, dtype=int)
+        self.visit_times = np.full(self.num_targets, np.nan)
+
         self.path_lengths = np.zeros(self.n)
         self.steps = 0
         self.elapsed = 0.0
@@ -324,72 +326,63 @@ class CentralNavigationEnv(gym.Env):
         self.boundary = False
         self.timeout = False
         self.done = False
+        self.new_target_ids = []
+        self.reward_terms = {
+            "visits": 0.0,
+            "completion": 0.0,
+            "time": 0.0,
+            "failure": 0.0,
+        }
+
+        # Current layouts intentionally start outside all target regions.
+        if np.any(self.distance_matrix() <= self.goal_tolerance):
+            raise ValueError("Initial robot positions overlap targets.")
 
         self.world.reset()
         self.sync_scene()
-
         return self.observation(), self.info()
 
     def step(self, action):
         if self.done:
-            raise RuntimeError(
-                "Episode finished: call reset() first."
-            )
+            raise RuntimeError("Episode finished: call reset() first.")
 
         action = np.asarray(action, dtype=np.float32)
         if action.shape != self.action_space.shape:
-            raise ValueError(
-                f"Expected shape {self.action_space.shape}"
-            )
+            raise ValueError(f"Expected shape {self.action_space.shape}")
         if not np.isfinite(action).all():
             raise ValueError("Actions must be finite.")
 
         commands = np.clip(action, -1, 1).reshape(self.n, 2)
-        speeds = (
-            (commands[:, 0] + 1) * 0.5 * self.max_speed
-        )
+        speeds = (commands[:, 0] + 1) * 0.5 * self.max_speed
         turns = commands[:, 1] * self.max_turn
 
-        old_distances = np.linalg.norm(
-            self.goals - self.positions, axis=1
-        )
-        old_arrivals = self.arrived.copy()
         old_time = self.elapsed
+        self.new_target_ids = []
 
         for _ in range(self.substeps):
-            active = ~self.arrived
-            old_positions = self.positions.copy()
+            previous = self.positions.copy()
 
-            self.positions[active, 0] += (
-                speeds[active]
-                * np.cos(self.headings[active])
-                * self.physics_dt
+            # Every robot remains movable, including previous visitors.
+            self.positions[:, 0] += (
+                speeds * np.cos(self.headings) * self.physics_dt
             )
-            self.positions[active, 1] += (
-                speeds[active]
-                * np.sin(self.headings[active])
-                * self.physics_dt
+            self.positions[:, 1] += (
+                speeds * np.sin(self.headings) * self.physics_dt
             )
-            self.headings[active] = self.wrap(
-                self.headings[active]
-                + turns[active] * self.physics_dt
+            self.headings = self.wrap(
+                self.headings + turns * self.physics_dt
             )
 
             self.path_lengths += np.linalg.norm(
-                self.positions - old_positions, axis=1
+                self.positions - previous, axis=1
             )
             self.elapsed += self.physics_dt
 
-            self.arrived |= (
-                np.linalg.norm(
-                    self.goals - self.positions, axis=1
-                ) <= self.goal_tolerance
-            )
+            self.new_target_ids.extend(self.update_visits())
 
             self.collision_pair = self.collision()
             self.boundary = bool(np.any(
-                np.abs(self.positions) + self.radius
-                > self.half_size
+                np.abs(self.positions) + self.radius > self.half_size
             ))
 
             self.sync_scene()
@@ -398,97 +391,96 @@ class CentralNavigationEnv(gym.Env):
             if (
                 self.collision_pair is not None
                 or self.boundary
-                or self.arrived.all()
+                or self.visited.all()
             ):
                 break
 
         self.steps += 1
 
-        distances = np.linalg.norm(
-            self.goals - self.positions, axis=1
-        )
-        progress = float(np.sum(old_distances - distances))
-        new_arrivals = int(
-            np.sum(self.arrived & ~old_arrivals)
-        )
+        failure = self.collision_pair is not None or self.boundary
+        success = bool(self.visited.all() and not failure)
 
-        reward = (
-            2.0 * progress
-            + 5.0 * new_arrivals
-            - 0.1 * (self.elapsed - old_time)
-        )
-
-        failure = (
-            self.collision_pair is not None or self.boundary
-        )
-        success = bool(self.arrived.all() and not failure)
-
-        if failure:
-            reward -= 20.0
-        elif success:
-            reward += 10.0
+        # Verification-stage reward. No distance-progress term yet.
+        self.reward_terms = {
+            "visits": self.visit_bonus * len(self.new_target_ids),
+            "completion": self.completion_bonus if success else 0.0,
+            "time": -self.time_cost_per_second * (
+                self.elapsed - old_time
+            ),
+            "failure": -self.failure_penalty if failure else 0.0,
+        }
+        reward = float(sum(self.reward_terms.values()))
 
         terminated = bool(failure or success)
         truncated = bool(
             self.steps >= self.max_steps and not terminated
         )
-
         self.timeout = truncated
         self.done = terminated or truncated
 
         return (
             self.observation(),
-            float(reward),
+            reward,
             terminated,
             truncated,
             self.info(),
         )
 
     def baseline_action(self):
-        commands = np.zeros(
-            (self.n, 2), dtype=np.float32
+        """Simple centralized assignment controller for smoke checks.
+
+        Assign distinct robots to open targets by minimum total straight-line
+        distance. This is a baseline policy, not a task ownership constraint
+        and not a collision-avoidance planner.
+        """
+        commands = np.tile(
+            [-1.0, 0.0], (self.n, 1)
+        ).astype(np.float32)
+        open_targets = np.flatnonzero(~self.visited)
+
+        if len(open_targets) == 0:
+            return commands.reshape(-1)
+
+        distances = self.distance_matrix()
+        assignments = itertools.permutations(
+            range(self.n), len(open_targets)
+        )
+        chosen = min(
+            assignments,
+            key=lambda robots: sum(
+                distances[i, j]
+                for i, j in zip(robots, open_targets)
+            ),
         )
 
-        for i in range(self.n):
-            if self.arrived[i]:
-                commands[i, 0] = -1.0
-                continue
-
-            delta = self.goals[i] - self.positions[i]
+        for i, j in zip(chosen, open_targets):
+            delta = self.targets[j] - self.positions[i]
             distance = float(np.linalg.norm(delta))
             error = float(self.wrap(
-                math.atan2(delta[1], delta[0])
-                - self.headings[i]
+                math.atan2(delta[1], delta[0]) - self.headings[i]
             ))
-
             speed = (
                 min(self.max_speed, distance)
                 * max(0.0, math.cos(error))
             )
-            turn = np.clip(
-                2 * error, -self.max_turn, self.max_turn
-            )
-
-            commands[i, 0] = (
-                2 * speed / self.max_speed - 1
-            )
-            commands[i, 1] = turn / self.max_turn
+            turn = np.clip(2 * error, -self.max_turn, self.max_turn)
+            commands[i] = [
+                2 * speed / self.max_speed - 1,
+                turn / self.max_turn,
+            ]
 
         return commands.reshape(-1)
 
 
 def rollout(env, scenario, seed, model=None):
     observation, _ = env.reset(
-        seed=seed,
-        options={"scenario": scenario},
+        seed=seed, options={"scenario": scenario}
     )
-
-    initial_state = {
+    initial = {
         "starts": env.positions.tolist(),
-        "goals": env.goals.tolist(),
+        "targets": env.targets.tolist(),
         "headings": env.headings.tolist(),
     }
-
     total_reward = 0.0
 
     while True:
@@ -499,196 +491,199 @@ def rollout(env, scenario, seed, model=None):
                 observation, deterministic=True
             )
 
-        observation, reward, terminated, truncated, info = (
-            env.step(action)
-        )
+        observation, reward, terminated, truncated, info = env.step(action)
         total_reward += reward
 
         if terminated or truncated:
             return {
                 "seed": seed,
-                "initial_state": initial_state,
+                "initial_state": initial,
                 **info,
                 "episode_reward": float(total_reward),
             }
 
 
 def summarize(rows):
+    successful = [r for r in rows if r["team_success"]]
     return {
         "episodes": len(rows),
-        "team_success_count": sum(
-            r["team_success"] for r in rows
-        ),
-        "mean_robots_reached": float(np.mean([
-            r["robots_reached"] for r in rows
+        "team_success_count": len(successful),
+        "mean_targets_visited": float(np.mean([
+            r["targets_visited"] for r in rows
         ])),
         "collision_count": sum(
             r["collision_pair"] is not None for r in rows
         ),
-        "boundary_count": sum(
-            r["boundary_violation"] for r in rows
+        "boundary_count": sum(r["boundary_violation"] for r in rows),
+        "timeout_count": sum(r["timeout"] for r in rows),
+        "mean_completion_time_success_s": (
+            float(np.mean([
+                r["completion_time_seconds"] for r in successful
+            ]))
+            if successful else None
         ),
-        "timeout_count": sum(
-            r["timeout"] for r in rows
-        ),
-        "mean_final_goal_distances_m": np.mean([
-            r["final_goal_distances_m"] for r in rows
-        ], axis=0).tolist(),
+        "mean_total_team_distance_m": float(np.mean([
+            r["total_team_distance_m"] for r in rows
+        ])),
     }
 
 
-def main():
-    """Check both interfaces using one Isaac Sim world."""
-    project = Path(__file__).resolve().parent
-    env = CentralNavigationEnv(
-        scenario="random_heading",
-        observation_mode="legacy",
-    )
+def run_semantic_checks(env):
+    stop = np.tile([-1.0, 0.0], env.n).astype(np.float32)
 
-    # Original observation interface.
-    check_env(env, warn=True)
+    # These controlled placements test task rules, not physical routes.
+    env.reset(seed=42, options={"scenario": "parallel"})
 
-    obs, _ = env.reset(
-        seed=42, options={"scenario": "parallel"}
-    )
-    expected = np.column_stack([
-        env.positions,
-        np.cos(env.headings),
-        np.sin(env.headings),
-        env.goals - env.positions,
-        env.arrived.astype(float),
-    ]).reshape(-1).astype(np.float32)
+    # R1 visits A, which was formerly R0's assigned goal.
+    env.positions[1] = env.targets[0].copy()
+    env.sync_scene()
+    _, _, terminated, truncated, info = env.step(stop)
+    assert info["visited_targets"] == [True, False, False]
+    assert info["first_visitor"] == [1, None, None]
+    assert info["new_targets_count"] == 1
+    assert info["reward_terms"]["visits"] == 5.0
+    assert not terminated and not truncated
+    print("PASS: R1 can visit target A", flush=True)
 
-    assert obs.shape == (21,)
-    assert np.array_equal(obs, expected)
-    assert env.observation_space.contains(obs)
-    print("PASS: legacy 21-value interface preserved", flush=True)
+    # R1 is still free to move.
+    env.headings[1] = 0.0
+    before = env.positions[1].copy()
+    command = stop.reshape(env.n, 2).copy()
+    command[1] = [1.0, 0.0]
+    env.step(command.reshape(-1))
+    assert np.linalg.norm(env.positions[1] - before) > 0
+    assert env.visited[0]
+    print("PASS: robots remain movable after visits", flush=True)
 
-    fixed = rollout(env, "parallel", 42)
-    assert fixed["team_success"], fixed
+    # Move R1 away before placing R0 at A to avoid a collision.
+    env.positions[1] = [-3.0, 0.0]
+    env.positions[0] = env.targets[0].copy()
+    env.sync_scene()
+    _, _, terminated, _, info = env.step(stop)
+    assert not terminated
+    assert info["targets_visited"] == 1
+    assert info["new_targets_count"] == 0
+    assert info["reward_terms"]["visits"] == 0.0
+    assert info["first_visitor"][0] == 1
+    print("PASS: repeat visits earn no target bonus", flush=True)
 
-    collision = rollout(env, "head_on", 42)
-    assert collision["collision_pair"] == [0, 1], collision
-    print("PASS: fixed goal-reaching and collision detection", flush=True)
+    # Keep R0 stationary at A while R1 visits B and R2 visits C.
+    stationary_r0 = env.positions[0].copy()
+    env.positions[1] = env.targets[1].copy()
+    env.sync_scene()
+    _, _, terminated, _, info = env.step(stop)
+    assert info["targets_visited"] == 2
+    assert not terminated
 
-    # No model is attached, so changing modes here is safe.
-    env.set_observation_mode("goal_relative")
-    check_env(env, warn=True)
-
-    obs, _ = env.reset(seed=20000)
-    assert obs.shape == (27,)
-    assert env.observation_space.contains(obs)
-    print("PASS: goal-relative 27-value interface", flush=True)
-
-    # Check body-frame geometry with a goal one meter east.
-    env.goals = env.positions + np.array([1.0, 0.0])
-    distance_scale = 2.0 * env.half_size
-
-    for heading, expected_offset in (
-        (0.0, [1.0, 0.0]),
-        (math.pi / 2, [0.0, -1.0]),
-        (math.pi, [-1.0, 0.0]),
-    ):
-        env.headings[:] = heading
-        features = env.observation().reshape(env.n, 9)
-        actual = features[:, 7:9] * distance_scale
-
-        assert np.allclose(
-            actual,
-            np.tile(expected_offset, (env.n, 1)),
-            atol=1e-6,
-        ), (heading, actual)
-
-    print("PASS: ahead/right/behind coordinate transforms", flush=True)
-
-    obs, _ = env.reset(seed=20000)
-    delta = env.goals - env.positions
-    body_offsets = (
-        obs.reshape(env.n, 9)[:, 7:9] * distance_scale
-    )
+    env.positions[2] = env.targets[2].copy()
+    env.sync_scene()
+    obs, _, terminated, truncated, info = env.step(stop)
+    assert info["team_success"]
+    assert terminated and not truncated
+    assert info["targets_visited"] == 3
+    assert info["first_visitor"] == [1, 1, 2]
+    assert info["reward_terms"]["completion"] == 10.0
+    assert np.array_equal(env.positions[0], stationary_r0)
     assert np.allclose(
-        np.linalg.norm(body_offsets, axis=1),
-        np.linalg.norm(delta, axis=1),
-        atol=1e-6,
+        obs[4 * env.n:-1].reshape(env.num_targets, 3)[:, 2],
+        [1, 1, 1],
     )
-    print("PASS: coordinate rotation preserves distance", flush=True)
+    print("PASS: collective completion with R0 stationary", flush=True)
+
+    env.reset(seed=42)
+    assert not env.visited.any()
+    assert np.all(env.first_visitor == -1)
+    assert np.isnan(env.visit_times).all()
+    print("PASS: reset clears visitation history", flush=True)
+
+    # Final visit and collision on the same substep: failure wins.
+    env.reset(seed=42, options={"scenario": "parallel"})
+    env.positions[0] = env.targets[0].copy()
+    env.positions[1] = env.targets[1].copy()
+    env.step(stop)
+    env.positions[1] = env.targets[2].copy()
+    env.positions[2] = env.targets[2].copy()
+    env.sync_scene()
+    _, _, terminated, truncated, info = env.step(stop)
+    assert info["targets_visited"] == 3
+    assert info["collision_pair"] == [1, 2]
+    assert not info["team_success"]
+    assert info["reward_terms"]["completion"] == 0.0
+    assert terminated and not truncated
+    print("PASS: collision overrides final-target success", flush=True)
+
+    env.reset(seed=42)
+    env.positions[0] = [4.8, -2.0]
+    env.sync_scene()
+    _, _, terminated, truncated, info = env.step(stop)
+    assert info["boundary_violation"]
+    assert terminated and not truncated
+    assert not info["team_success"]
+    print("PASS: boundary violation terminates as failure", flush=True)
+
+    env.reset(seed=42)
+    for _ in range(env.max_steps):
+        _, _, terminated, truncated, info = env.step(stop)
+        if terminated or truncated:
+            break
+    assert truncated and not terminated
+    assert info["timeout"] and info["targets_visited"] == 0
+    print("PASS: stationary team reaches time limit", flush=True)
 
     first, _ = env.reset(seed=123)
     repeated, _ = env.reset(seed=123)
     different, _ = env.reset(seed=124)
-
     assert np.array_equal(first, repeated)
     assert not np.array_equal(first, different)
-    print("PASS: seeded randomized resets", flush=True)
+    print("PASS: randomized resets are reproducible", flush=True)
 
-    # Check that arrival masking freezes only the arrived robot.
-    env.reset(seed=42, options={"scenario": "parallel"})
-    env.positions[0] = env.goals[0].copy()
-    env.arrived[0] = True
-    before_positions = env.positions.copy()
-    before_heading = float(env.headings[0])
-    env.sync_scene()
 
-    command = np.tile(
-        [1.0, 0.5], env.n
-    ).astype(np.float32)
-    env.step(command)
+def main():
+    env = CentralNavigationEnv(scenario="random_heading")
 
-    assert np.array_equal(
-        env.positions[0], before_positions[0]
-    )
-    assert env.headings[0] == before_heading
-    assert np.all(
-        np.linalg.norm(
-            env.positions[1:] - before_positions[1:],
-            axis=1,
-        ) > 0
-    )
-    print("PASS: arrival masking is per robot", flush=True)
+    check_env(env, warn=True)
+    print("PASS: Gymnasium/SB3 interface, 22 observations", flush=True)
 
-    # The observation change must not alter baseline dynamics.
-    legacy_reference = fixed
-    relative_fixed = rollout(env, "parallel", 42)
-    assert relative_fixed == legacy_reference
-    print("PASS: baseline rollout unchanged between observation modes", flush=True)
+    run_semantic_checks(env)
 
+    # Smoke-check the simple controller in the existing layouts.
     results = {}
     for scenario, seeds in (
+        ("parallel", [42]),
         ("random_parallel", range(10000, 10020)),
         ("random_heading", range(20000, 20020)),
     ):
-        rows = [
-            rollout(env, scenario, seed)
-            for seed in seeds
-        ]
-        summary = summarize(rows)
+        rows = [rollout(env, scenario, seed) for seed in seeds]
         results[scenario] = {
-            "summary": summary,
+            "summary": summarize(rows),
             "episodes": rows,
         }
-
         print(
             f"BASELINE | {scenario} | "
-            f"success={summary['team_success_count']}/20 | "
-            f"collision={summary['collision_count']} | "
-            f"boundary={summary['boundary_count']} | "
-            f"timeout={summary['timeout_count']}",
+            f"{json.dumps(results[scenario]['summary'])}",
             flush=True,
         )
 
-    output = project / "outputs/goal_relative_check"
-    output.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    output = (
+        Path(__file__).resolve().parent
+        / "outputs/collective_visitation_check"
+        / stamp
+    )
+    output.mkdir(parents=True, exist_ok=False)
+
+    report = {
+        "task_version": env.task_version,
+        "semantic_checks_passed": True,
+        "reward_stage": "visit bonuses only; progress shaping deferred",
+        "baseline_results": results,
+    }
     (output / "results.json").write_text(
-        json.dumps(results, indent=2) + "\n"
+        json.dumps(report, indent=2, allow_nan=False) + "\n"
     )
 
-    for scenario, result in results.items():
-        assert (
-            result["summary"]["team_success_count"] == 20
-        ), f"Baseline check failed for {scenario}"
-
     env.close()
-    print("\nALL GOAL-RELATIVE CHECKS PASSED", flush=True)
+    print("\nALL COLLECTIVE SEMANTIC CHECKS PASSED", flush=True)
     print(f"Results: {output / 'results.json'}", flush=True)
 
 
@@ -702,6 +697,8 @@ if __name__ == "__main__":
     finally:
         sys.stdout.flush()
         sys.stderr.flush()
-        simulation_app.close()
-
-    sys.exit(exit_code)
+        try:
+            simulation_app.close()
+        finally:
+            # Preserve the intended status if close raises SystemExit.
+            os._exit(exit_code)
