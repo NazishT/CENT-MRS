@@ -1,4 +1,4 @@
-"""Train fresh centralized PPO with full-range initial headings."""
+"""Train centralized PPO using goal-relative observations."""
 
 from navigation import (
     CentralNavigationEnv,
@@ -18,7 +18,7 @@ from stable_baselines3.common.monitor import Monitor
 
 
 ROOT = Path(__file__).resolve().parent
-OUTPUT = ROOT / "outputs/ppo_random_heading"
+OUTPUT = ROOT / "outputs/ppo_goal_relative"
 
 LEARNING_RATE = 1e-4
 BLOCK_STEPS = 51_200
@@ -41,11 +41,18 @@ def main():
     if OUTPUT.exists():
         raise FileExistsError(
             f"Output folder already exists: {OUTPUT}\n"
-            "Inspect it before restarting; previous results will not be overwritten."
+            "Inspect it before restarting to avoid overwriting results."
         )
+
     OUTPUT.mkdir(parents=True)
 
-    raw_env = CentralNavigationEnv(scenario="random_heading")
+    raw_env = CentralNavigationEnv(
+        scenario="random_heading",
+        observation_mode="goal_relative",
+    )
+
+    assert raw_env.observation_space.shape == (27,)
+
     env = Monitor(
         raw_env,
         filename=str(OUTPUT / "training.monitor.csv"),
@@ -57,7 +64,7 @@ def main():
         ),
     )
 
-    # Fresh weights and optimizer: no checkpoint is loaded.
+    # Fresh model: previous checkpoints use a different observation layout.
     model = PPO(
         "MlpPolicy",
         env,
@@ -77,10 +84,13 @@ def main():
 
     config = {
         "initialization": "fresh",
+        "observation_mode": "goal_relative",
+        "observation_size": 27,
         "training_scenario": "random_heading",
         "training_seed": TRAINING_SEED,
         "training_block_reset_seeds": [
-            1000 + block for block in range(1, NUMBER_OF_BLOCKS + 1)
+            1000 + block
+            for block in range(1, NUMBER_OF_BLOCKS + 1)
         ],
         "learning_rate": LEARNING_RATE,
         "block_steps": BLOCK_STEPS,
@@ -96,12 +106,13 @@ def main():
         "net_arch": [128, 128],
         "validation_seeds": VALIDATION_SEEDS,
         "selection_rule": (
-            "Combined team successes across both validation sets; "
-            "then combined mean arrivals; then lower mean final distance."
+            "Combined team successes; then combined mean arrivals; "
+            "then lower mean final distance."
         ),
         "scope": (
-            "Single training seed, repeated development validation. "
-            "Not a held-out test or a controlled causal comparison."
+            "Single training seed with repeated development validation. "
+            "Observation changes include body-frame goal offsets and "
+            "fixed metric scaling. Not a held-out evaluation."
         ),
     }
     save_json(OUTPUT / "config.json", config)
@@ -118,6 +129,7 @@ def main():
         record = {
             "label": label,
             "cumulative_steps": int(model.num_timesteps),
+            "observation_mode": "goal_relative",
             "validation": {},
             "episodes": {},
         }
@@ -128,6 +140,7 @@ def main():
                 for seed in seeds
             ]
             summary = summarize(rows)
+
             record["validation"][scenario] = summary
             record["episodes"][scenario] = rows
 
@@ -165,8 +178,10 @@ def main():
         if best_score is None or score > best_score:
             best_score = score
             best_steps = int(model.num_timesteps)
+
             model.save(str(OUTPUT / "best_model.zip"))
             save_json(OUTPUT / "best_results.json", record)
+
             print(
                 f"NEW BEST CHECKPOINT | Steps={best_steps} | "
                 f"combined_success={score[0]}/40",
@@ -177,7 +192,8 @@ def main():
         save_json(OUTPUT / "validation_history.json", history)
 
     print(
-        "\nSTARTING FRESH HEADING TRAINING\n"
+        "\nSTARTING GOAL-RELATIVE TRAINING\n"
+        "Observation size: 27\n"
         f"Learning rate: {LEARNING_RATE}\n"
         f"Planned training steps: {BLOCK_STEPS * NUMBER_OF_BLOCKS}\n"
         f"Output: {OUTPUT}",
@@ -192,8 +208,8 @@ def main():
             flush=True,
         )
 
-        # Evaluation uses the same simulator. Discard cached observations
-        # and seed the next reset before returning to training.
+        # Validation changes the shared simulator state.
+        # Force fresh observations when returning to training.
         model.set_env(env, force_reset=True)
         model.get_env().seed(1000 + block)
 
@@ -204,7 +220,6 @@ def main():
         )
         training_seconds += time.perf_counter() - started
 
-        # Save before evaluation so this training block is preserved.
         model.save(str(OUTPUT / "latest_model.zip"))
         validate(f"after_block_{block}")
 
@@ -212,8 +227,11 @@ def main():
             "completed": block == NUMBER_OF_BLOCKS,
             "completed_blocks": block,
             "cumulative_training_steps": int(model.num_timesteps),
+            "observation_mode": "goal_relative",
             "training_wall_seconds": training_seconds,
-            "total_wall_seconds": time.perf_counter() - experiment_start,
+            "total_wall_seconds": (
+                time.perf_counter() - experiment_start
+            ),
             "best_steps": best_steps,
             "best_checkpoint": str(OUTPUT / "best_model.zip"),
             "latest_checkpoint": str(OUTPUT / "latest_model.zip"),
@@ -221,7 +239,7 @@ def main():
         })
 
     env.close()
-    print("\nHEADING TRAINING COMPLETE", flush=True)
+    print("\nGOAL-RELATIVE TRAINING COMPLETE", flush=True)
     print(f"Best checkpoint steps: {best_steps}", flush=True)
     print(f"Files saved in: {OUTPUT}", flush=True)
 
@@ -237,4 +255,5 @@ if __name__ == "__main__":
         sys.stdout.flush()
         sys.stderr.flush()
         simulation_app.close()
+
     sys.exit(exit_code)
