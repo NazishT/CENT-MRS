@@ -1,4 +1,16 @@
-"""Fresh centralized PPO training on curriculum Stage 1."""
+"""CENT-MRS: centralized PPO curriculum Stage 2.
+
+Continue from the successful Stage 1 checkpoint.
+
+Training distance: 1.0–2.0 m.
+
+Evaluate:
+    Stage 1 retention
+    Stage 2 learning
+    Original random parallel
+    Original random heading
+    Original fixed parallel
+"""
 
 from pathlib import Path
 import json
@@ -8,13 +20,30 @@ import time
 import traceback
 
 ROOT = Path(__file__).resolve().parent
-OUTPUT = ROOT / "outputs/ppo_collective_curriculum_stage1"
+
+SOURCE = ROOT / "outputs/ppo_collective_curriculum_stage1"
+CHECKPOINT = SOURCE / "best_model.zip"
+
+OUTPUT = ROOT / "outputs/ppo_collective_curriculum_stage2"
+
+if not CHECKPOINT.is_file():
+    raise SystemExit(f"Missing checkpoint: {CHECKPOINT}")
 
 if OUTPUT.exists():
     raise SystemExit(
-        f"Output directory already exists: {OUTPUT}\n"
-        "Inspect its results before starting another run."
+        f"Output directory already exists: {OUTPUT}"
     )
+
+source_config = json.loads(
+    (SOURCE / "config.json").read_text()
+)
+
+source_summary = json.loads(
+    (SOURCE / "run_summary.json").read_text()
+)
+
+if not source_summary["stage_gate_passed"]:
+    raise SystemExit("Stage 1 has not passed its training gate.")
 
 from navigation import (
     CentralNavigationEnv,
@@ -28,53 +57,137 @@ from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.logger import configure
 
 
-TRAINING_SEED = 42
-LEARNING_RATE = 1e-4
+STAGE = 2
+EXPECTED_START_STEPS = 102_400
+
 BLOCK_STEPS = 25_600
 MAX_BLOCKS = 4
-STAGE = 1
+
 REQUIRED_SUCCESSES = 18
 REQUIRED_CONSECUTIVE_CHECKS = 2
 
-STAGE_SEEDS = list(range(30000, 30020))
-ORIGINAL_SEEDS = {
-    "random_parallel": list(range(10000, 10020)),
-    "random_heading": list(range(20000, 20020)),
-}
+BLOCK_RESET_SEEDS = [1005, 1006, 1007, 1008]
+
+STAGE1_SEEDS = list(range(30000, 30020))
+STAGE2_SEEDS = list(range(30000, 30020))
+
+PARALLEL_SEEDS = list(range(10000, 10020))
+HEADING_SEEDS = list(range(20000, 20020))
 
 
 def save_json(path, data):
     temporary = path.with_suffix(".tmp")
+
     temporary.write_text(
         json.dumps(data, indent=2, allow_nan=False) + "\n"
     )
+
     temporary.replace(path)
 
 
 def save_model(model, name):
     temporary = OUTPUT / f"{name}.tmp.zip"
+
     model.save(str(temporary))
+
     temporary.replace(OUTPUT / f"{name}.zip")
 
 
+def extended_summary(rows):
+    summary = summarize(rows)
+
+    count = len(rows)
+
+    summary["per_target_visit_counts"] = [
+        sum(
+            bool(row["visited_targets"][j])
+            for row in rows
+        )
+        for j in range(3)
+    ]
+
+    summary["per_robot_contribution_counts"] = [
+        sum(
+            robot in row["first_visitor"]
+            for row in rows
+        )
+        for robot in range(3)
+    ]
+
+    summary["per_robot_mean_path_m"] = [
+        sum(
+            row["path_lengths_m"][robot]
+            for row in rows
+        ) / count
+        for robot in range(3)
+    ]
+
+    summary["per_robot_stationary_counts"] = [
+        sum(
+            row["path_lengths_m"][robot] <= 0.001
+            for row in rows
+        )
+        for robot in range(3)
+    ]
+
+    summary["all_robots_contributed"] = sum(
+        len(set(row["first_visitor"]) - {None}) == 3
+        for row in rows
+    )
+
+    successful = [
+        row for row in rows
+        if row["team_success"]
+    ]
+
+    summary["mean_successful_team_distance_m"] = (
+        sum(
+            row["total_team_distance_m"]
+            for row in successful
+        ) / len(successful)
+        if successful else None
+    )
+
+    return summary
+
+
 def main():
+
     OUTPUT.mkdir(parents=True, exist_ok=False)
+
     env = None
     logger = None
 
     try:
+
         raw_env = CentralNavigationEnv(
             scenario="curriculum_parallel",
             observation_mode="collective",
             curriculum_stage=STAGE,
         )
 
-        if raw_env.task_version != "collective_visitation_v2_progress":
-            raise RuntimeError("Unexpected task version.")
-        if raw_env.reset_version != "distance_curriculum_v1":
-            raise RuntimeError("Unexpected curriculum reset version.")
+        if raw_env.task_version != source_config["task_version"]:
+            raise RuntimeError("Task version mismatch.")
+
+        if raw_env.reset_version != source_config["reset_version"]:
+            raise RuntimeError("Curriculum version mismatch.")
+
         if raw_env.observation_space.shape != (22,):
             raise RuntimeError("Expected 22 observations.")
+
+        if raw_env.action_space.shape != (6,):
+            raise RuntimeError("Expected six actions.")
+
+        reward_coefficients = {
+            "progress": raw_env.progress_weight,
+            "first_visit": raw_env.visit_bonus,
+            "completion": raw_env.completion_bonus,
+            "time_per_second": raw_env.time_cost_per_second,
+            "failure": raw_env.failure_penalty,
+        }
+
+        if reward_coefficients != source_config["reward_coefficients"]:
+            raise RuntimeError("Reward coefficients have changed.")
 
         env = Monitor(
             raw_env,
@@ -89,114 +202,122 @@ def main():
             ),
         )
 
-        model = PPO(
-            "MlpPolicy",
-            env,
-            learning_rate=LEARNING_RATE,
-            n_steps=512,
-            batch_size=128,
-            n_epochs=10,
-            gamma=0.99,
-            gae_lambda=0.95,
-            clip_range=0.2,
-            ent_coef=0.01,
-            policy_kwargs={"net_arch": [128, 128]},
-            seed=TRAINING_SEED,
+        # Restore the actor, critic, optimizer and PPO settings.
+
+        model = PPO.load(
+            str(CHECKPOINT),
+            env=env,
             device="cpu",
-            verbose=1,
+            force_reset=True,
         )
+
+        starting_steps = int(model.num_timesteps)
+
+        if starting_steps != EXPECTED_START_STEPS:
+            raise RuntimeError(
+                f"Expected {EXPECTED_START_STEPS} steps, "
+                f"found {starting_steps}."
+            )
 
         logger = configure(
-            str(OUTPUT / "ppo_logs"), ["stdout", "csv"]
+            str(OUTPUT / "ppo_logs"),
+            ["stdout", "csv"],
         )
+
         model.set_logger(logger)
 
-        config = {
-            "initialization": "fresh",
-            "task_version": raw_env.task_version,
-            "reset_version": raw_env.reset_version,
-            "training_scenario": "curriculum_parallel",
+        config = dict(source_config)
+
+        config.update({
+            "initialization": "stage1_best_checkpoint",
+            "source_checkpoint": str(CHECKPOINT),
+            "starting_training_steps": starting_steps,
             "curriculum_stage": STAGE,
             "initial_distance_range_m": list(
                 raw_env.curriculum_ranges[STAGE]
             ),
-            "observation_size": 22,
-            "training_seed": TRAINING_SEED,
-            "training_block_reset_seeds": [
-                1000 + block for block in range(1, MAX_BLOCKS + 1)
-            ],
-            "learning_rate": LEARNING_RATE,
-            "block_steps": BLOCK_STEPS,
-            "maximum_blocks": MAX_BLOCKS,
-            "maximum_training_steps": BLOCK_STEPS * MAX_BLOCKS,
-            "n_steps": 512,
-            "batch_size": 128,
-            "n_epochs": 10,
-            "gamma": 0.99,
-            "gae_lambda": 0.95,
-            "clip_range": 0.2,
-            "ent_coef": 0.01,
-            "net_arch": [128, 128],
-            "reward_coefficients": {
-                "progress": raw_env.progress_weight,
-                "first_visit": raw_env.visit_bonus,
-                "completion": raw_env.completion_bonus,
-                "time_per_second": raw_env.time_cost_per_second,
-                "failure": raw_env.failure_penalty,
-            },
-            "stage_validation_seeds": STAGE_SEEDS,
-            "original_validation_seeds": ORIGINAL_SEEDS,
+            "training_block_reset_seeds": BLOCK_RESET_SEEDS,
+            "maximum_additional_steps": BLOCK_STEPS * MAX_BLOCKS,
+            "planned_cumulative_steps": (
+                starting_steps + BLOCK_STEPS * MAX_BLOCKS
+            ),
+            "stage_validation_seeds": STAGE2_SEEDS,
+            "retention_validation_seeds": STAGE1_SEEDS,
             "stage_gate": {
-                "required_successes_out_of_20": REQUIRED_SUCCESSES,
-                "consecutive_post_training_checks":
-                    REQUIRED_CONSECUTIVE_CHECKS,
+                "stage2_required_successes": 18,
+                "stage1_required_successes": 18,
+                "consecutive_checks": 2,
             },
             "checkpoint_selection": (
-                "Stage 1: maximize successes, then mean targets visited, "
-                "then minimize failure episodes, then minimize mean "
-                "successful completion time."
+                "Maximize the lower success count across Stages 1 "
+                "and 2, then Stage 2 successes, Stage 2 coverage, "
+                "safety and successful completion efficiency."
             ),
             "scope": (
-                "Single fresh training seed with repeated development "
-                "validation. Stage 1 success does not establish success "
-                "on the original scenarios. No automatic stage promotion."
+                "Stage 2 curriculum development experiment. "
+                "Continues Stage 1 policy. Repeated validation "
+                "scenarios, single training lineage."
             ),
-        }
+        })
+
         save_json(OUTPUT / "config.json", config)
 
-        start_time = time.perf_counter()
-        training_seconds = 0.0
         history = []
+
         best_score = None
         best_steps = None
+
         consecutive_passes = 0
 
-        # Matching baseline for meaningful Stage 1 time comparisons.
+        training_seconds = 0.0
+        experiment_start = time.perf_counter()
+
+        print(
+            "\nSTARTING CURRICULUM STAGE 2\n"
+            f"Checkpoint: {CHECKPOINT}\n"
+            f"Starting steps: {starting_steps}\n"
+            "Initial distance: 1.0–2.0 m\n"
+            f"Learning rate: {model.lr_schedule(1.0)}\n"
+            f"Maximum additional steps: {BLOCK_STEPS * MAX_BLOCKS}\n"
+            f"Output: {OUTPUT}",
+            flush=True,
+        )
+
+        # Establish matching Stage 2 baseline.
+
         baseline_rows = [
             rollout(
                 raw_env,
                 "curriculum_parallel",
                 seed,
-                curriculum_stage=STAGE,
+                curriculum_stage=2,
             )
-            for seed in STAGE_SEEDS
+            for seed in STAGE2_SEEDS
         ]
-        baseline = summarize(baseline_rows)
-        save_json(OUTPUT / "stage_baseline.json", {
-            "summary": baseline,
-            "episodes": baseline_rows,
-        })
-        if baseline["team_success_count"] != len(STAGE_SEEDS):
-            raise RuntimeError(
-                "Stage 1 baseline failed; inspect stage_baseline.json."
-            )
+
+        baseline = extended_summary(baseline_rows)
+
+        save_json(
+            OUTPUT / "stage_baseline.json",
+            {
+                "summary": baseline,
+                "episodes": baseline_rows,
+            }
+        )
+
         print(
             f"STAGE BASELINE | {json.dumps(baseline)}",
             flush=True,
         )
 
+        if baseline["team_success_count"] != len(STAGE2_SEEDS):
+            raise RuntimeError("Stage 2 baseline regression.")
+
         def validate(label, count_for_gate):
-            nonlocal best_score, best_steps, consecutive_passes
+
+            nonlocal best_score
+            nonlocal best_steps
+            nonlocal consecutive_passes
 
             record = {
                 "label": label,
@@ -210,50 +331,96 @@ def main():
                 (
                     "curriculum_stage_1",
                     "curriculum_parallel",
-                    STAGE_SEEDS,
-                    STAGE,
+                    STAGE1_SEEDS,
+                    1,
                 ),
-                ("random_parallel", "random_parallel",
-                 ORIGINAL_SEEDS["random_parallel"], None),
-                ("random_heading", "random_heading",
-                 ORIGINAL_SEEDS["random_heading"], None),
+                (
+                    "curriculum_stage_2",
+                    "curriculum_parallel",
+                    STAGE2_SEEDS,
+                    2,
+                ),
+                (
+                    "random_parallel",
+                    "random_parallel",
+                    PARALLEL_SEEDS,
+                    None,
+                ),
+                (
+                    "random_heading",
+                    "random_heading",
+                    HEADING_SEEDS,
+                    None,
+                ),
             ]
 
             for name, scenario, seeds, stage in cases:
+
                 rows = [
                     rollout(
-                        raw_env, scenario, seed, model,
+                        raw_env,
+                        scenario,
+                        seed,
+                        model,
                         curriculum_stage=stage,
                     )
                     for seed in seeds
                 ]
-                summary = summarize(rows)
-                summary["per_target_visit_counts"] = [
-                    sum(bool(row["visited_targets"][j]) for row in rows)
-                    for j in range(3)
-                ]
-                record["episodes"][name] = rows
-                record["validation"][name] = summary
 
-                completion = summary["mean_completion_time_success_s"]
+                summary = extended_summary(rows)
+
+                record["validation"][name] = summary
+                record["episodes"][name] = rows
+
+                completion = summary[
+                    "mean_completion_time_success_s"
+                ]
+
                 completion_text = (
-                    "N/A" if completion is None else f"{completion:.3f}s"
+                    "N/A"
+                    if completion is None
+                    else f"{completion:.3f}s"
                 )
+
+                paths = [
+                    round(value, 3)
+                    for value in summary["per_robot_mean_path_m"]
+                ]
+
                 print(
                     f"VALIDATION | Steps={model.num_timesteps} | "
                     f"scenario={name} | "
-                    f"success={summary['team_success_count']}/{len(rows)} | "
+                    f"success={summary['team_success_count']}/20 | "
                     f"targets={summary['mean_targets_visited']:.2f}/3 | "
                     f"A/B/C={summary['per_target_visit_counts']} | "
                     f"collision={summary['collision_count']} | "
                     f"boundary={summary['boundary_count']} | "
                     f"timeouts={summary['timeout_count']} | "
-                    f"successful_completion={completion_text}",
+                    f"completion={completion_text}",
                     flush=True,
                 )
 
-            fixed = rollout(raw_env, "parallel", 42, model)
+                print(
+                    f"CONTRIBUTION | {name} | "
+                    f"R0/R1/R2="
+                    f"{summary['per_robot_contribution_counts']} | "
+                    f"stationary="
+                    f"{summary['per_robot_stationary_counts']} | "
+                    f"paths={paths} | "
+                    f"all_contributed="
+                    f"{summary['all_robots_contributed']}/20",
+                    flush=True,
+                )
+
+            fixed = rollout(
+                raw_env,
+                "parallel",
+                42,
+                model,
+            )
+
             record["fixed_scenario"] = fixed
+
             print(
                 f"FIXED | Steps={model.num_timesteps} | "
                 f"success={fixed['team_success']} | "
@@ -261,143 +428,261 @@ def main():
                 flush=True,
             )
 
-            primary = record["validation"]["curriculum_stage_1"]
-            rows = record["episodes"]["curriculum_stage_1"]
+            retention = record["validation"][
+                "curriculum_stage_1"
+            ]
+
+            primary = record["validation"][
+                "curriculum_stage_2"
+            ]
+
+            stage1_success = retention["team_success_count"]
+            stage2_success = primary["team_success_count"]
+
+            primary_rows = record["episodes"][
+                "curriculum_stage_2"
+            ]
+
             failures = sum(
                 row["collision_pair"] is not None
                 or row["boundary_violation"]
-                for row in rows
+                for row in primary_rows
             )
-            completion = primary["mean_completion_time_success_s"]
+
+            completion = primary[
+                "mean_completion_time_success_s"
+            ]
+
+            distance = primary[
+                "mean_successful_team_distance_m"
+            ]
 
             score = (
-                primary["team_success_count"],
+                min(stage1_success, stage2_success),
+                stage2_success,
                 primary["mean_targets_visited"],
                 -failures,
-                -completion if completion is not None else -float("inf"),
+                -completion if completion is not None
+                else -float("inf"),
+                -distance if distance is not None
+                else -float("inf"),
             )
 
-            if best_score is None or score > best_score:
-                best_score = score
-                best_steps = int(model.num_timesteps)
-                save_model(model, "best_model")
-                save_json(OUTPUT / "best_results.json", record)
-                print(
-                    f"NEW BEST CHECKPOINT | Steps={best_steps} | "
-                    f"stage_success={primary['team_success_count']}/20",
-                    flush=True,
+            if count_for_gate:
+
+                passed = (
+                    stage1_success >= REQUIRED_SUCCESSES
+                    and stage2_success >= REQUIRED_SUCCESSES
                 )
 
-            if count_for_gate:
-                if primary["team_success_count"] >= REQUIRED_SUCCESSES:
+                if passed:
                     consecutive_passes += 1
                 else:
                     consecutive_passes = 0
 
-            record["consecutive_stage_passes"] = consecutive_passes
+            record["consecutive_stage_passes"] = (
+                consecutive_passes
+            )
+
+            if best_score is None or score > best_score:
+
+                best_score = score
+                best_steps = int(model.num_timesteps)
+
+                save_model(model, "best_model")
+
+                save_json(
+                    OUTPUT / "best_results.json",
+                    record,
+                )
+
+                print(
+                    f"NEW BEST CHECKPOINT | Steps={best_steps} | "
+                    f"Stage1={stage1_success}/20 | "
+                    f"Stage2={stage2_success}/20",
+                    flush=True,
+                )
+
             history.append(record)
-            save_json(OUTPUT / "validation_history.json", history)
+
+            save_json(
+                OUTPUT / "validation_history.json",
+                history,
+            )
 
             print(
-                f"STAGE GATE | consecutive_passes="
-                f"{consecutive_passes}/{REQUIRED_CONSECUTIVE_CHECKS}",
+                f"STAGE GATE | "
+                f"retention={stage1_success}/20 | "
+                f"stage2={stage2_success}/20 | "
+                f"consecutive_passes="
+                f"{consecutive_passes}/"
+                f"{REQUIRED_CONSECUTIVE_CHECKS}",
                 flush=True,
             )
-            return consecutive_passes >= REQUIRED_CONSECUTIVE_CHECKS
+
+            return (
+                consecutive_passes
+                >= REQUIRED_CONSECUTIVE_CHECKS
+            )
 
         def write_status(blocks, completed=False, reason=None):
-            save_json(OUTPUT / "run_summary.json", {
-                "completed": completed,
-                "completed_blocks": blocks,
-                "cumulative_training_steps": int(model.num_timesteps),
-                "curriculum_stage": STAGE,
-                "stage_gate_passed": (
-                    consecutive_passes >= REQUIRED_CONSECUTIVE_CHECKS
-                ),
-                "consecutive_stage_passes": consecutive_passes,
-                "stop_reason": reason,
-                "training_wall_seconds": training_seconds,
-                "total_wall_seconds": time.perf_counter() - start_time,
-                "best_steps": best_steps,
-                "best_checkpoint": str(OUTPUT / "best_model.zip"),
-                "latest_checkpoint": str(OUTPUT / "latest_model.zip"),
-                "scope": config["scope"],
-            })
 
-        print(
-            "\nSTARTING FRESH CURRICULUM STAGE 1\n"
-            "Initial distance: 0.5–1.0 m\n"
-            "Three robots, three shared targets\n"
-            f"Learning rate: {LEARNING_RATE}\n"
-            f"Maximum steps: {BLOCK_STEPS * MAX_BLOCKS}\n"
-            f"Output: {OUTPUT}",
-            flush=True,
-        )
+            save_json(
+                OUTPUT / "run_summary.json",
+                {
+                    "completed": completed,
+                    "completed_blocks": blocks,
+                    "curriculum_stage": STAGE,
+                    "starting_training_steps": starting_steps,
+                    "additional_completed_steps": (
+                        int(model.num_timesteps) - starting_steps
+                    ),
+                    "cumulative_training_steps": int(
+                        model.num_timesteps
+                    ),
+                    "stage_gate_passed": (
+                        consecutive_passes
+                        >= REQUIRED_CONSECUTIVE_CHECKS
+                    ),
+                    "consecutive_stage_passes":
+                        consecutive_passes,
+                    "stop_reason": reason,
+                    "training_wall_seconds": training_seconds,
+                    "total_wall_seconds": (
+                        time.perf_counter() - experiment_start
+                    ),
+                    "best_steps": best_steps,
+                    "best_checkpoint": str(
+                        OUTPUT / "best_model.zip"
+                    ),
+                    "latest_checkpoint": str(
+                        OUTPUT / "latest_model.zip"
+                    ),
+                    "scope": config["scope"],
+                },
+            )
+
+        # Measure transfer to Stage 2 before any additional learning.
 
         save_model(model, "latest_model")
         write_status(0)
-        validate("before_training", count_for_gate=False)
+
+        validate(
+            "before_stage2_training",
+            count_for_gate=False,
+        )
+
         write_status(0)
 
-        for block in range(1, MAX_BLOCKS + 1):
-            print(f"\nTRAINING BLOCK {block}/{MAX_BLOCKS}", flush=True)
+        for block, reset_seed in enumerate(
+            BLOCK_RESET_SEEDS,
+            start=1,
+        ):
 
-            # Evaluation changed the shared simulator state.
-            # Reset into the default curriculum training scenario.
+            print(
+                f"\nTRAINING BLOCK {block}/{MAX_BLOCKS}",
+                flush=True,
+            )
+
             raw_env.set_curriculum_stage(STAGE)
-            model.set_env(env, force_reset=True)
-            model.get_env().seed(1000 + block)
+
+            model.set_env(
+                env,
+                force_reset=True,
+            )
+
+            model.get_env().seed(reset_seed)
 
             started = time.perf_counter()
+
             model.learn(
                 total_timesteps=BLOCK_STEPS,
                 reset_num_timesteps=False,
                 log_interval=1,
             )
-            training_seconds += time.perf_counter() - started
 
-            logger.record("time/total_timesteps", model.num_timesteps)
+            training_seconds += (
+                time.perf_counter() - started
+            )
+
+            logger.record(
+                "time/total_timesteps",
+                model.num_timesteps,
+            )
+
             logger.dump(step=model.num_timesteps)
 
             save_model(model, "latest_model")
             write_status(block)
 
             gate_passed = validate(
-                f"after_block_{block}", count_for_gate=True
+                f"after_block_{block}",
+                count_for_gate=True,
             )
+
             finished = gate_passed or block == MAX_BLOCKS
-            reason = (
-                "stage_gate_passed" if gate_passed
-                else "stage_training_budget_exhausted" if finished
-                else None
+
+            if gate_passed:
+                reason = "stage_gate_passed"
+            elif finished:
+                reason = "stage_training_budget_exhausted"
+            else:
+                reason = None
+
+            write_status(
+                block,
+                completed=finished,
+                reason=reason,
             )
-            write_status(block, completed=finished, reason=reason)
 
             if finished:
                 break
 
-        print("\nCURRICULUM STAGE 1 COMPLETE", flush=True)
-        print(f"Stage gate passed: {gate_passed}", flush=True)
-        print(f"Best checkpoint steps: {best_steps}", flush=True)
-        print(f"Files saved in: {OUTPUT}", flush=True)
+        print(
+            "\nCURRICULUM STAGE 2 COMPLETE",
+            flush=True,
+        )
+
+        print(
+            f"Stage gate passed: {gate_passed}",
+            flush=True,
+        )
+
+        print(
+            f"Best checkpoint steps: {best_steps}",
+            flush=True,
+        )
+
+        print(
+            f"Files saved in: {OUTPUT}",
+            flush=True,
+        )
 
     finally:
+
         if env is not None:
             env.close()
+
         if logger is not None:
             logger.close()
 
 
 if __name__ == "__main__":
+
     exit_code = 0
+
     try:
         main()
+
     except BaseException:
         exit_code = 1
         traceback.print_exc()
+
     finally:
+
         sys.stdout.flush()
         sys.stderr.flush()
+
         try:
             simulation_app.close()
         finally:
