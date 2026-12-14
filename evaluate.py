@@ -1,383 +1,307 @@
-"""Diagnose three PPO checkpoints on shared development scenarios."""
+"""Inspect raw PPO actions and compare deterministic/stochastic behavior."""
 
-from navigation import CentralNavigationEnv, simulation_app, summarize
-
+from pathlib import Path
+from datetime import datetime, timezone
 import csv
 import json
+import os
 import sys
 import traceback
-from datetime import datetime, timezone
-from pathlib import Path
-
-import numpy as np
-from stable_baselines3 import PPO
-
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-
 
 ROOT = Path(__file__).resolve().parent
-CHECKPOINTS = {
-    "heading_best_204800": ROOT / "outputs/ppo_random_heading/best_model.zip",
-    "heading_latest_307200": ROOT / "outputs/ppo_random_heading/latest_model.zip",
-}
-SEEDS = list(range(20000, 20020))
+SOURCE = ROOT / "outputs/ppo_collective_parallel_continued"
+CHECKPOINT = SOURCE / "best_model.zip"
 
-TAIL_SECONDS = 5.0
+if not CHECKPOINT.is_file():
+    raise SystemExit(f"Missing checkpoint: {CHECKPOINT}")
 
-# Descriptive diagnostic thresholds, not changes to the environment.
-LOW_SPEED = 0.01       # m/s
-LOW_TURN = 0.05        # rad/s
+from navigation import CentralNavigationEnv, simulation_app
 
-
-def write_json(path, data):
-    path.write_text(json.dumps(data, indent=2) + "\n")
+import numpy as np
+import torch
+from stable_baselines3 import PPO
+from stable_baselines3.common.distributions import DiagGaussianDistribution
 
 
-def run_episode(env, model, seed):
-    obs, _ = env.reset(seed=seed, options={"scenario": "random_heading"})
-    initial = {
-        "starts": env.positions.tolist(),
-        "goals": env.goals.tolist(),
-        "headings": env.headings.tolist(),
-    }
+EXPECTED_STEPS = 153_600
+SCENARIO = "random_parallel"
+SCENARIO_SEEDS = list(range(10000, 10020))
 
-    times = [float(env.elapsed)]
-    positions = [env.positions.copy()]
-    distances = [np.linalg.norm(env.goals - env.positions, axis=1)]
-    actions, active_masks, speeds, turns = [], [], [], []
-    arrival_times = [None] * env.n
+
+def save_json(path, data):
+    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+
+
+def run_episode(env, model, deterministic, scenario_seed, output):
+    mode = "deterministic" if deterministic else "stochastic"
+    action_seed = 50000 + scenario_seed
+
+    np.random.seed(action_seed)
+    torch.manual_seed(action_seed)
+
+    obs, info = env.reset(
+        seed=scenario_seed,
+        options={"scenario": SCENARIO},
+    )
+
+    records = []
     total_reward = 0.0
+    step = 0
 
     while True:
-        action, _ = model.predict(obs, deterministic=True)
-        command = np.clip(
-            np.asarray(action, dtype=np.float32), -1, 1
-        ).reshape(env.n, 2)
-        active = ~env.arrived.copy()
+        # Inspect the policy distribution BEFORE action clipping.
+        with torch.no_grad():
+            obs_tensor, _ = model.policy.obs_to_tensor(obs)
+            distribution = model.policy.get_distribution(obs_tensor)
 
-        # Match navigation.py's action conversion.
-        speed = (command[:, 0] + 1) * 0.5 * env.max_speed
-        turn = command[:, 1] * env.max_turn
+            if not isinstance(distribution, DiagGaussianDistribution):
+                raise RuntimeError(
+                    "This diagnostic expects an unsquashed diagonal Gaussian."
+                )
 
-        actions.append(command.copy())
-        active_masks.append(active)
-        speeds.append(np.where(active, speed, 0.0))
-        turns.append(np.where(active, turn, 0.0))
+            normal = distribution.distribution
+            means = normal.mean.cpu().numpy()[0]
+            stds = normal.stddev.cpu().numpy()[0]
 
-        obs, reward, terminated, truncated, info = env.step(action)
-        total_reward += reward
+            # Exact Gaussian probability that the raw action is <= -1.
+            stop_probabilities = normal.cdf(
+                torch.full_like(normal.mean, -1.0)
+            ).cpu().numpy()[0]
 
-        for i in range(env.n):
-            if env.arrived[i] and arrival_times[i] is None:
-                arrival_times[i] = float(env.elapsed)
+            # Use the mean for deterministic evaluation;
+            # otherwise draw one action from the policy distribution.
+            raw_action = distribution.get_actions(
+                deterministic=deterministic
+            ).cpu().numpy()[0]
 
-        times.append(float(env.elapsed))
-        positions.append(env.positions.copy())
-        distances.append(np.linalg.norm(env.goals - env.positions, axis=1))
+        if not np.all(np.isfinite(raw_action)):
+            raise RuntimeError("Policy produced a non-finite action.")
+
+        # Same clipping rule used for ordinary unsquashed Box actions.
+        applied_action = np.clip(
+            raw_action,
+            env.action_space.low,
+            env.action_space.high,
+        )
+
+        for robot in range(3):
+            forward = 2 * robot
+            turn = forward + 1
+            records.append({
+                "step": step,
+                "simulation_seconds": float(info["simulation_seconds"]),
+                "robot": robot,
+                "raw_forward_mean": float(means[forward]),
+                "raw_forward_std": float(stds[forward]),
+                "probability_forward_at_stop": float(
+                    stop_probabilities[forward]
+                ),
+                "raw_forward_action": float(raw_action[forward]),
+                "applied_forward_action": float(applied_action[forward]),
+                "forward_at_stop": bool(raw_action[forward] <= -1.0),
+                "forward_at_max": bool(raw_action[forward] >= 1.0),
+                "raw_turn_action": float(raw_action[turn]),
+                "applied_turn_action": float(applied_action[turn]),
+            })
+
+        obs, reward, terminated, truncated, info = env.step(applied_action)
+        total_reward += float(reward)
+        step += 1
 
         if terminated or truncated:
             break
 
-    trace = {
-        "time_s": np.asarray(times),
-        "positions_m": np.asarray(positions),
-        "distances_m": np.asarray(distances),
-        "actions": np.asarray(actions),
-        "active_at_interval_start": np.asarray(active_masks),
-        "requested_speed_m_s": np.asarray(speeds),
-        "requested_turn_rad_s": np.asarray(turns),
-        "goals_m": env.goals.copy(),
-    }
+    csv_path = output / f"{mode}_{scenario_seed}_actions.csv"
+    with csv_path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(records[0]))
+        writer.writeheader()
+        writer.writerows(records)
 
-    # Weight the final window by actual simulated interval duration.
-    t = trace["time_s"]
-    cutoff = max(t[0], t[-1] - TAIL_SECONDS)
-    weights = np.maximum(0.0, t[1:] - np.maximum(t[:-1], cutoff))
-
-    robots = []
-    for i in range(env.n):
-        arrived = bool(env.arrived[i])
-        delta = env.goals[i] - env.positions[i]
-        heading_error = float(env.wrap(
-            np.arctan2(delta[1], delta[0]) - env.headings[i]
-        ))
-
-        row = {
-            "robot_id": i,
-            "arrived": arrived,
-            "arrival_time_control_resolution_s": arrival_times[i],
-            "final_distance_m": float(trace["distances_m"][-1, i]),
-            "minimum_distance_control_resolution_m": float(
-                trace["distances_m"][:, i].min()
+    robot_summaries = []
+    for robot in range(3):
+        rows = [row for row in records if row["robot"] == robot]
+        robot_summaries.append({
+            "robot": robot,
+            "path_length_m": float(info["path_lengths_m"][robot]),
+            "stationary": bool(info["path_lengths_m"][robot] <= 0.001),
+            "path_over_0_10m": bool(info["path_lengths_m"][robot] > 0.10),
+            "mean_raw_forward_mean": float(np.mean([
+                row["raw_forward_mean"] for row in rows
+            ])),
+            "min_raw_forward_mean": min(
+                row["raw_forward_mean"] for row in rows
             ),
-            "path_length_m": float(env.path_lengths[i]),
-            "final_heading_error_rad": heading_error,
-            "tail_active_seconds": 0.0,
-            "tail_mean_speed_m_s": None,
-            "tail_mean_abs_turn_rad_s": None,
-            "tail_low_speed_fraction": None,
-            "tail_speed_lower_bound_fraction": None,
-            "tail_speed_upper_bound_fraction": None,
-            "tail_turn_bound_fraction": None,
-            "tail_distance_reduction_m": None,
-            "tail_motion": "arrived",
-        }
+            "max_raw_forward_mean": max(
+                row["raw_forward_mean"] for row in rows
+            ),
+            "mean_raw_forward_std": float(np.mean([
+                row["raw_forward_std"] for row in rows
+            ])),
+            "mean_probability_forward_at_stop": float(np.mean([
+                row["probability_forward_at_stop"] for row in rows
+            ])),
+            "actual_forward_at_stop_fraction": float(np.mean([
+                row["forward_at_stop"] for row in rows
+            ])),
+            "actual_forward_at_max_fraction": float(np.mean([
+                row["forward_at_max"] for row in rows
+            ])),
+        })
 
-        # Exclude arrived robots: arrival masking makes their zero speed normal.
-        if not arrived:
-            w = weights * trace["active_at_interval_start"][:, i]
-            if w.sum() <= 0:
-                raise RuntimeError("No active diagnostic interval.")
-
-            def mean(values):
-                return float(np.average(values, weights=w))
-
-            v = trace["requested_speed_m_s"][:, i]
-            omega = trace["requested_turn_rad_s"][:, i]
-            a = trace["actions"][:, i, :]
-
-            mean_v = mean(v)
-            mean_turn = mean(np.abs(omega))
-            low_fraction = mean(v < LOW_SPEED)
-            distance_at_cutoff = float(np.interp(
-                cutoff, t, trace["distances_m"][:, i]
-            ))
-
-            if low_fraction >= 0.9:
-                motion = (
-                    "mostly_stationary"
-                    if mean_turn < LOW_TURN
-                    else "mostly_turning_in_place"
-                )
-            else:
-                motion = "moving_or_intermittent"
-
-            row.update({
-                "tail_active_seconds": float(w.sum()),
-                "tail_mean_speed_m_s": mean_v,
-                "tail_mean_abs_turn_rad_s": mean_turn,
-                "tail_low_speed_fraction": low_fraction,
-                "tail_speed_lower_bound_fraction": mean(a[:, 0] <= -0.999),
-                "tail_speed_upper_bound_fraction": mean(a[:, 0] >= 0.999),
-                "tail_turn_bound_fraction": mean(np.abs(a[:, 1]) >= 0.999),
-                "tail_distance_reduction_m": (
-                    distance_at_cutoff - row["final_distance_m"]
-                ),
-                "tail_motion": motion,
-            })
-
-        robots.append(row)
-
-    episode = {
-        "seed": seed,
-        "initial_state": initial,
-        **info,
-        "terminated": bool(terminated),
-        "truncated": bool(truncated),
-        "episode_reward": float(total_reward),
-        "robots": robots,
+    result = {
+        "mode": mode,
+        "scenario": SCENARIO,
+        "scenario_seed": scenario_seed,
+        "action_seed": action_seed,
+        "control_steps": step,
+        "episode_reward": total_reward,
+        "evaluation": info,
+        "robots": robot_summaries,
     }
-    return episode, trace
 
+    save_json(output / f"{mode}_{scenario_seed}.json", result)
 
-def plot_trace(trace, episode, env, destination, label):
-    fig, axes = plt.subplots(2, 2, figsize=(12, 9))
-    xy, distance_ax, speed_ax, turn_ax = axes.flat
-    colors = ["tab:blue", "tab:green", "tab:orange"]
-    t = trace["time_s"]
-
-    for i, color in enumerate(colors):
-        p = trace["positions_m"][:, i]
-        goal = trace["goals_m"][i]
-        name = f"Robot {i}"
-
-        xy.plot(p[:, 0], p[:, 1], color=color, label=name)
-        xy.scatter(*p[0], color=color, marker="o")
-        xy.scatter(*p[-1], color=color, marker="s")
-        xy.scatter(*goal, color=color, marker="*", s=160)
-
-        distance_ax.plot(
-            t, trace["distances_m"][:, i], color=color, label=name
-        )
-        # Each value describes the interval [t[k], t[k+1]).
-        speed_ax.stairs(
-            trace["requested_speed_m_s"][:, i], t, color=color
-        )
-        turn_ax.stairs(
-            trace["requested_turn_rad_s"][:, i], t, color=color
-        )
-
-    xy.set(
-        title="Trajectories: circle=start, square=end, star=goal",
-        xlabel="x (m)", ylabel="y (m)",
-        xlim=(-env.half_size, env.half_size),
-        ylim=(-env.half_size, env.half_size),
+    print(
+        f"{mode.upper()} | seed={scenario_seed} | "
+        f"visited={info['targets_visited']}/3 | "
+        f"A/B/C={info['visited_targets']} | "
+        f"R0_path={info['path_lengths_m'][0]:.4f}m | "
+        f"success={info['team_success']}",
+        flush=True,
     )
-    xy.set_aspect("equal")
-    xy.legend()
 
-    distance_ax.axhline(
-        env.goal_tolerance, color="black", linestyle="--",
-        label="Arrival threshold",
-    )
-    distance_ax.set(
-        title="Distance to assigned goal",
-        xlabel="Simulation time (s)", ylabel="Distance (m)",
-    )
-    distance_ax.legend()
-    speed_ax.set(
-        title="Requested forward speed, arrival-masked",
-        xlabel="Simulation time (s)", ylabel="Speed (m/s)",
-    )
-    turn_ax.set(
-        title="Requested turn rate, arrival-masked",
-        xlabel="Simulation time (s)", ylabel="Turn rate (rad/s)",
-    )
-    for ax in axes.flat:
-        ax.grid(alpha=0.25)
+    return result
 
-    fig.suptitle(
-        f"{label} | seed={episode['seed']} | "
-        f"arrivals={episode['robots_reached']}/3 | "
-        f"boundary={episode['boundary_violation']} | "
-        f"timeout={episode['timeout']}"
-    )
-    fig.tight_layout()
-    fig.savefig(destination, dpi=160)
-    plt.close(fig)
+
+def summarize(episodes):
+    evaluations = [episode["evaluation"] for episode in episodes]
+    successful_times = [
+        row["completion_time_seconds"]
+        for row in evaluations
+        if row["team_success"]
+    ]
+
+    summary = {
+        "episodes": len(episodes),
+        "team_success_count": sum(
+            bool(row["team_success"]) for row in evaluations
+        ),
+        "mean_targets_visited": float(np.mean([
+            row["targets_visited"] for row in evaluations
+        ])),
+        "per_target_visit_counts_A_B_C": [
+            sum(bool(row["visited_targets"][j]) for row in evaluations)
+            for j in range(3)
+        ],
+        "collision_count": sum(
+            row["collision_pair"] is not None for row in evaluations
+        ),
+        "boundary_count": sum(
+            bool(row["boundary_violation"]) for row in evaluations
+        ),
+        "timeout_count": sum(
+            bool(row["timeout"]) for row in evaluations
+        ),
+        "mean_completion_time_success_s": (
+            float(np.mean(successful_times)) if successful_times else None
+        ),
+        "mean_total_team_distance_m": float(np.mean([
+            row["total_team_distance_m"] for row in evaluations
+        ])),
+        "robots": [],
+    }
+
+    for robot in range(3):
+        rows = [episode["robots"][robot] for episode in episodes]
+        summary["robots"].append({
+            "robot": robot,
+            "stationary_episodes": sum(row["stationary"] for row in rows),
+            "episodes_path_over_0_10m": sum(
+                row["path_over_0_10m"] for row in rows
+            ),
+            "mean_path_length_m": float(np.mean([
+                row["path_length_m"] for row in rows
+            ])),
+            "mean_raw_forward_mean": float(np.mean([
+                row["mean_raw_forward_mean"] for row in rows
+            ])),
+            "mean_raw_forward_std": float(np.mean([
+                row["mean_raw_forward_std"] for row in rows
+            ])),
+            "mean_probability_forward_at_stop": float(np.mean([
+                row["mean_probability_forward_at_stop"] for row in rows
+            ])),
+            "actual_forward_at_stop_fraction": float(np.mean([
+                row["actual_forward_at_stop_fraction"] for row in rows
+            ])),
+        })
+
+    return summary
 
 
 def main():
-    for path in CHECKPOINTS.values():
-        if not path.is_file():
-            raise FileNotFoundError(path)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    output = ROOT / "outputs/collective_action_diagnostics" / stamp
 
-    # Separate output data for each diagnostic run; source files stay unchanged.
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    output = ROOT / "outputs/heading_diagnostics" / stamp
-    output.mkdir(parents=True, exist_ok=False)
-
-    env = CentralNavigationEnv(scenario="random_heading")
-    summaries = {}
-    robot_rows = []
-    reference_states = {}
-
-    for label, checkpoint in CHECKPOINTS.items():
-        model = PPO.load(str(checkpoint), device="cpu")
-        folder = output / label
-        folder.mkdir()
-        episodes = []
-        plotted_outcomes = set()
-
-        for seed in SEEDS:
-            episode, trace = run_episode(env, model, seed)
-
-            # Check that all policies receive identical initial conditions.
-            state = episode["initial_state"]
-            if seed in reference_states:
-                if state != reference_states[seed]:
-                    raise RuntimeError(f"Scenario mismatch for seed {seed}")
-            else:
-                reference_states[seed] = state
-
-            episodes.append(episode)
-            np.savez_compressed(folder / f"seed_{seed}.npz", **trace)
-
-            for robot in episode["robots"]:
-                robot_rows.append({
-                    "policy": label,
-                    "seed": seed,
-                    "episode_timeout": episode["timeout"],
-                    "episode_boundary": episode["boundary_violation"],
-                    "episode_collision": episode["collision_pair"] is not None,
-                    **robot,
-                })
-
-            if episode["team_success"]:
-                outcome = "success"
-            elif episode["collision_pair"] is not None:
-                outcome = "collision"
-            elif episode["boundary_violation"]:
-                outcome = "boundary"
-            else:
-                outcome = "timeout"
-
-            if outcome not in plotted_outcomes:
-                plot_trace(
-                    trace, episode, env,
-                    folder / f"{outcome}_seed_{seed}.png", label,
-                )
-                plotted_outcomes.add(outcome)
-
-            print(
-                f"{label} | seed={seed} | "
-                f"arrivals={episode['robots_reached']}/3 | {outcome}",
-                flush=True,
-            )
-
-        write_json(folder / "episodes.json", episodes)
-        summary = summarize(episodes)
-
-        unfinished_timeout_robots = [
-            robot
-            for episode in episodes if episode["timeout"]
-            for robot in episode["robots"] if not robot["arrived"]
-        ]
-        summary["unfinished_robots_in_timeout_episodes"] = len(
-            unfinished_timeout_robots
+    model = PPO.load(str(CHECKPOINT), device="cpu")
+    if int(model.num_timesteps) != EXPECTED_STEPS:
+        raise RuntimeError(
+            f"Expected {EXPECTED_STEPS} steps; "
+            f"checkpoint contains {model.num_timesteps}."
         )
-        summary["timeout_robot_tail_motion_counts"] = {
-            category: sum(
-                r["tail_motion"] == category
-                for r in unfinished_timeout_robots
-            )
-            for category in (
-                "mostly_stationary",
-                "mostly_turning_in_place",
-                "moving_or_intermittent",
-            )
+    if model.use_sde or model.policy.squash_output:
+        raise RuntimeError("Unsupported policy distribution for this check.")
+
+    model.policy.set_training_mode(False)
+
+    env = CentralNavigationEnv(
+        scenario=SCENARIO,
+        observation_mode="collective",
+    )
+    try:
+        if env.task_version != "collective_visitation_v2_progress":
+            raise RuntimeError("Unexpected environment version.")
+        if env.observation_space != model.observation_space:
+            raise RuntimeError("Observation space differs from checkpoint.")
+        if env.action_space != model.action_space:
+            raise RuntimeError("Action space differs from checkpoint.")
+
+        output.mkdir(parents=True, exist_ok=False)
+        summaries = {}
+
+        for deterministic in (True, False):
+            mode = "deterministic" if deterministic else "stochastic"
+            episodes = [
+                run_episode(env, model, deterministic, seed, output)
+                for seed in SCENARIO_SEEDS
+            ]
+            summaries[mode] = summarize(episodes)
+            save_json(output / f"{mode}_episodes.json", episodes)
+
+            print(f"\n{mode.upper()} SUMMARY", flush=True)
+            print(json.dumps(summaries[mode], indent=2), flush=True)
+
+        result = {
+            "checkpoint": str(CHECKPOINT),
+            "checkpoint_steps": int(model.num_timesteps),
+            **summaries,
+            "scope": (
+                "Same 20 development scenarios for both modes. "
+                "One action-sampling seed per stochastic episode. "
+                "Not independent training seeds or held-out evaluation."
+            ),
+            "aggregation": (
+                "Action statistics are averaged within each episode, "
+                "then equally across episodes. The two modes visit "
+                "different states after their actions diverge. "
+                "Forward standard deviation is policy sampling spread, "
+                "not variability of the mean across states."
+            ),
         }
-        summary["per_robot_arrival_counts"] = [
-            sum(e["robots"][i]["arrived"] for e in episodes)
-            for i in range(env.n)
-        ]
-        summary["checkpoint"] = str(checkpoint)
-        summary["checkpoint_steps"] = int(model.num_timesteps)
-        summaries[label] = summary
-
-        # Save completed policy results immediately.
-        write_json(output / "summary.json", summaries)
-        print(f"\nPOLICY SUMMARY: {label}", flush=True)
-        print(json.dumps(summary, indent=2), flush=True)
-
-    with (output / "robots.csv").open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(robot_rows[0]))
-        writer.writeheader()
-        writer.writerows(robot_rows)
-
-    write_json(output / "diagnostic_settings.json", {
-        "validation_seeds": SEEDS,
-        "deterministic": True,
-        "tail_seconds": TAIL_SECONDS,
-        "low_speed_m_s": LOW_SPEED,
-        "low_turn_rad_s": LOW_TURN,
-        "mostly_low_speed_fraction": 0.9,
-        "notes": [
-            "Repeated development scenarios, not a held-out test.",
-            "Motion labels describe behavior; they do not establish its cause.",
-            "Bound fractions describe clipped commands, not raw network means.",
-            "Commands are masked using arrival state at interval start.",
-            "A robot arriving within an interval stops during that interval.",
-            "Arrival times and minimum distances have control-step resolution.",
-            "Final-window distance reduction uses interpolated sample distance.",
-        ],
-    })
-
-    env.close()
-    print("\nDIAGNOSTICS COMPLETE", flush=True)
-    print(f"OUTPUT DIRECTORY: {output}", flush=True)
+        save_json(output / "summary.json", result)
+        print(f"\nDIAGNOSTICS COMPLETE\nOutput: {output}", flush=True)
+    finally:
+        env.close()
 
 
 if __name__ == "__main__":
@@ -385,10 +309,12 @@ if __name__ == "__main__":
     try:
         main()
     except BaseException:
-        exit_code = 1
         traceback.print_exc()
+        exit_code = 1
     finally:
         sys.stdout.flush()
         sys.stderr.flush()
-        simulation_app.close()
-    sys.exit(exit_code)
+        try:
+            simulation_app.close()
+        finally:
+            os._exit(exit_code)
